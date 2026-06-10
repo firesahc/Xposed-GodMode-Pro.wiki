@@ -1,6 +1,6 @@
 ## 概述
 
-Xposed-GodMode 的注入层是连接 Xposed Framework 和 GodMode 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `HookLauncher` 同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
+Xposed-GodModePro 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `HookLauncher` 同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
 
 ## 入口声明
 
@@ -28,7 +28,7 @@ public void initZygote(StartupParam startupParam) {
 }
 ```
 
-`ModuleResources.init()` 内部将模块路径和 `XModuleResources` 实例存入 `GmResources` 静态字段。后续在 `injectIntoTargetApp` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodMode 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodMode 的布局和字符串资源（用于显示编辑面板）。
+`ModuleResources.init()` 内部将模块路径和 `XModuleResources` 实例存入 `GmResources` 静态字段。后续在 `injectIntoTargetApp` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodModePro 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodModePro 的布局和字符串资源（用于显示编辑面板）。
 
 ## handleLoadPackage 分流
 
@@ -228,7 +228,7 @@ DebugLayoutHook.install(switchProp)
   ├── Android >= 10 (SDK >= 29):
   │   ├── ModernHook: Hook SystemProperties.native_get → 拦截 "debug.layout" → return "true"
   │   └── DisplayHook: Hook DisplayProperties.debug_layout() → return Optional.of(true)
-  └── 抑制 GodMode 自身覆盖层的调试绘制:
+  └── 抑制 GodModePro 自身覆盖层的调试绘制:
       ├── ViewGroup.onDebugDrawMargins → XC_MethodReplacement.DO_NOTHING
       ├── ViewGroup.onDebugDraw → TAG_GM_CMP 标记的 View 跳过绘制
       └── View.debugDrawFocus → TAG_GM_CMP 标记的 View 跳过绘制
@@ -260,7 +260,7 @@ XposedHelpers.findAndHookMethod(Activity.class, "dispatchKeyEvent", KeyEvent.cla
 
 ## Property 响应式链
 
-`Property<V>` 是 GodMode 的轻量级响应式属性实现，基于 `AtomicReference` 保证线程安全的引用比较，驱动编辑模式的状态分发。
+`Property<V>` 是 GodModePro 的轻量级响应式属性实现，基于 `AtomicReference` 保证线程安全的引用比较，驱动编辑模式的状态分发。
 
 ### 核心机制
 
@@ -397,7 +397,7 @@ List<View> views = getMatcher().matchAllViews(decorView, engineRule.getMatchSpec
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
-│                     GodMode 生命周期与 Hook 架构总图                        │
+│                     GodModePro 生命周期与 Hook 架构总图                        │
 └───────────────────────────────────────────────────────────────────────────┘
 
  Zygote 阶段:
@@ -522,4 +522,4 @@ List<View> views = getMatcher().matchAllViews(decorView, engineRule.getMatchSpec
 | 规则差异计算 | `removeAll` + 分离撤销（revRemove/revModify） | 增量更新，只撤销实际变化的部分 |
 | 布局防抖 | 200ms `postDelayed` + Activity 级排程 | 应对 RecyclerView 动态内容，避免频繁重应用 |
 | RecyclerView Hook | 全局单次惰性安装 | 运行时确认类存在，避免类加载失败 |
-| 模块资源注入 | `AssetManager.addAssetPath()` 反射 | 使目标应用能加载 GodMode 的 UI 资源 |
+| 模块资源注入 | `AssetManager.addAssetPath()` 反射 | 使目标应用能加载 GodModePro 的 UI 资源 |

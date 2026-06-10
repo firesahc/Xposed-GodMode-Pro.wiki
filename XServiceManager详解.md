@@ -1,6 +1,6 @@
 ## 概述
 
-XServiceManager 是 GodMode 的核心基础设施，它绕过了 Android 5.0 之后 SELinux 对 `ServiceManager.addService()` 的强制策略限制。无需修改 `sepolicy`，XServiceManager 即可在 `system_server` 进程中注册自定义 Binder 服务，使其对所有用户应用可见。
+XServiceManager 是 GodModePro 的核心基础设施，它绕过了 Android 5.0 之后 SELinux 对 `ServiceManager.addService()` 的强制策略限制。无需修改 `sepolicy`，XServiceManager 即可在 `system_server` 进程中注册自定义 Binder 服务，使其对所有用户应用可见。
 
 实现方式：劫持系统 clipboard 服务，通过动态代理（`java.lang.reflect.Proxy`）替换 `IServiceManager`，实现向 `system_server` 添加自定义服务。
 
@@ -342,4 +342,4 @@ public interface LogDelegate {
 }
 ```
 
-GodMode 在 `HookLauncher.bootstrapSystemService()` 中注入 `Logger` 实现，使 XServiceManager 的日志同时写入 logcat（tag: `XServiceManager`）和 `godmodepro.log` 文件。
+GodModePro 在 `HookLauncher.bootstrapSystemService()` 中注入 `Logger` 实现，使 XServiceManager 的日志同时写入 logcat（tag: `XServiceManager`）和 `godmodepro.log` 文件。

@@ -93,7 +93,7 @@ SettingsActivity
 | **路径限制** | `getCanonicalPath()` 验证图片文件必须位于 `/data/misc/godmode/` 下 |
 | **文件大小限制** | 图片文件不超过 5MB |
 | **应用阻断** | `BlockListChecker` 自动跳过系统界面、桌面、输入法等关键应用 |
-| **资源包 ID 冲突** | 拒绝目标应用使用 `0x7f` 冲突包 ID（GodMode 使用 `0x95`） |
+| **资源包 ID 冲突** | 拒绝目标应用使用 `0x7f` 冲突包 ID（GodModePro 使用 `0x95`） |
 | **原子写入** | tmp → rename 防止数据损坏 |
 | **JSON 校验** | 反序列化异常时自动删除损坏的规则文件 |
 
@@ -131,7 +131,7 @@ versionName: 6.0.0
 项目包含三个模块：
 
 ```
-Xposed-GodMode/
+Xposed-GodModePro/
 ├── app/                   # Xposed 模块主工程（AIDL + UI + 注入）
 ├── engine/                # 规则引擎库（匹配器 + 执行器 + 事件总线）
 └── libxservicemanager/    # 系统服务注入框架
@@ -254,7 +254,7 @@ cat /data/misc/godmode/godmodepro-system_server.log
 logcat -s HookLauncher:D | grep "injection complete"
 ```
 
-成功注入的日志标志：`[GodMode] injection complete for: com.example.app`
+成功注入的日志标志：`[GodModePro] injection complete for: com.example.app`
 
 ### 屏蔽后控件恢复
 
@@ -313,7 +313,7 @@ Logger.java 自身 (5 条内部 Log.w()) GodModePro           ❌ (防递归)
 # 查看特定类的 DEBUG 级别日志
 logcat -s HookLauncher:D
 
-# 查看所有 GodMode 模块日志（GodModePro 为全局开关）
+# 查看所有 GodModePro 模块日志（GodModePro 为全局开关）
 logcat -s GodModePro:D
 
 # 组合过滤多个类
@@ -339,7 +339,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 ├── godmodepro-system_server.log.2         # 轮转备份 2
 ├── godmodepro-com.example.app.log         # 目标 App
 ├── godmodepro-com.example.app.log.1
-├── godmodepro-com.kaisar.xposed.godmode.log  # GodMode UI
+├── godmodepro-com.kaisar.xposed.godmode.log  # GodModePro UI
 └── ...
 ```
 
@@ -347,7 +347,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 |------|--------|----------|
 | system_server | `godmodepro-system_server.log` | `RuleServiceServer` 构造时 |
 | 目标 App | `godmodepro-{包名}.log` | `HookLauncher.injectIntoTargetApp()` |
-| GodMode UI | `godmodepro-{包名}.log` | 同上 |
+| GodModePro UI | `godmodepro-{包名}.log` | 同上 |
 
 **目录与权限:** 首次写入时 `ensureWorldAccessible()` 自动创建 `/data/misc/godmode/` 并设为 0777 权限，各进程各自创建自己的日志文件并设 0777。
 

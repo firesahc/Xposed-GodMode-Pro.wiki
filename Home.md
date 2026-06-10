@@ -1,6 +1,6 @@
 # 上帝模式Pro
 
-> **Xposed-GodMode** 是一个 LSPosed/Xposed 模块，允许你在任意 Android 应用中屏蔽或修改你不喜欢的 UI 元素，类似于 PC 端的 AdBlock。
+> **Xposed-GodModePro** 是一个 LSPosed/Xposed 模块，允许你在任意 Android 应用中屏蔽或修改你不喜欢的 UI 元素，类似于 PC 端的 AdBlock。
 
 ## 基本信息
 
@@ -71,7 +71,7 @@
 - 查看模块日志：`logcat -s HookLauncher:D RuleServiceServer:I`
 - 查看全部模块日志：`logcat -s GodModePro:D`（全局开关）
 - 查看 system_server 日志文件：`/data/misc/godmode/godmodepro.log`（自动写入）
-- 确认日志中有 `[GodMode] injection complete for: com.example.app`
+- 确认日志中有 `[GodModePro] injection complete for: com.example.app`
 
 ### 屏蔽后控件恢复
 

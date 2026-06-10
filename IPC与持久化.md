@@ -1,4 +1,4 @@
-GodMode 的架构采用 Client-Server 模式。规则编辑 UI 运行在目标 App 进程中，而规则存储和持久化运行在 SystemServer 进程中。两者通过 Binder IPC 通信，由 AIDL 定义接口契约。
+GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目标 App 进程中，而规则存储和持久化运行在 SystemServer 进程中。两者通过 Binder IPC 通信，由 AIDL 定义接口契约。
 
 ---
 
@@ -342,7 +342,7 @@ boolean isValidImagePath(String filePath) {
 ```
 
 双重检查：
-1. `getCanonicalPath()` 解析符号链接和 `..` 后以 GodMode 数据目录为前缀
+1. `getCanonicalPath()` 解析符号链接和 `..` 后以 GodModePro 数据目录为前缀
 2. 文件名以 `.webp` 结尾
 
 防止恶意客户端通过 `openImageFileDescriptor()` 读取系统其他目录的文件。
@@ -377,7 +377,7 @@ void notifyObserverRuleChanged(String packageName, ActRules actRules) {
 }
 ```
 
-`"*"` 包名用于 GodMode 自身的管理界面，可接收所有应用的事件。
+`"*"` 包名用于 GodModePro 自身的管理界面，可接收所有应用的事件。
 
 ### 60s 死观察者清理
 
@@ -459,7 +459,7 @@ public AppRules getAllRules() {
 
 ## PermissionEnforcer
 
-验证 IPC 调用方的身份，防止未授权的 App 访问 GodMode 的规则数据。
+验证 IPC 调用方的身份，防止未授权的 App 访问 GodModePro 的规则数据。
 
 ### 校验原理
 
@@ -478,8 +478,8 @@ boolean checkPermission(String permPackage) {
 
 | 模式 | 方法 | 用途 | 校验目标 |
 |------|------|------|----------|
-| 单包名 | `enforcePermission(String message)` | 管理员操作 | 仅允许 GodMode 自身包名 (`com.viewblocker.jrsen`) |
-| 多包名 | `enforcePermission(String[] permPackages, String message)` | 应用规则操作 | 允许目标 App 或 GodMode 自身 |
+| 单包名 | `enforcePermission(String message)` | 管理员操作 | 仅允许 GodModePro 自身包名 (`com.viewblocker.jrsen`) |
+| 多包名 | `enforcePermission(String[] permPackages, String message)` | 应用规则操作 | 允许目标 App 或 GodModePro 自身 |
 
 ---
 
@@ -524,7 +524,7 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 │   ├── 1712345678.webp                   # 屏蔽快照截图 (WebP 80%)
 │   ├── 1712345679.webp                   # 修改替换图片
 │   └── ...
-├── com.kaisar.xposed.godmode/            # GodMode UI 自身
+├── com.kaisar.xposed.godmode/            # GodModePro UI 自身
 │   ├── ...                               
 │   └── ...
 └── ...
