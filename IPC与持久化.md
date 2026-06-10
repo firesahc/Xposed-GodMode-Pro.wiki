@@ -1,0 +1,600 @@
+GodMode 的架构采用 Client-Server 模式。规则编辑 UI 运行在目标 App 进程中，而规则存储和持久化运行在 SystemServer 进程中。两者通过 Binder IPC 通信，由 AIDL 定义接口契约。
+
+---
+
+## IPC 整体架构
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│                        目标 App 进程 (Client)                             │
+│                                                                          │
+│  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐    │
+│  │ ViewController │   │  RuleServiceClient   │   │IGodModeManager   │    │
+│  │ (UI 编辑)      │──▶│  (DCL 单例)          │──▶│ (Stub.asInterface)│   │
+│  └───────┬───────┘   └──────────────────────┘   └────────┬─────────┘    │
+│          │                    ▲                           │              │
+│          │                    │                      Binder IPC          │
+│  ┌──────────────┐            │                           │              │
+│  │ServiceObserver│────────────┘                           │              │
+│  │(主线程桥接)   │  IObserver (2 回调)                    │              │
+│  └──────────────┘                                         │              │
+└───────────────────────────────────────────────────────────┼──────────────┘
+                                                            │
+┌───────────────────────────────────────────────────────────┼──────────────┐
+│                 SystemServer 进程 (Server)                  │              │
+│                                                            ▼              │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │                      RuleServiceServer                              │  │
+│  │                      (IGodModeManager.Stub)                         │  │
+│  │                                                                    │  │
+│  │  ┌─────────────────┐   ┌────────────────────────────────────────┐ │  │
+│  │  │PermissionEnforcer│   │      WorkflowOrchestrator             │ │  │
+│  │  │(UID→包名校验)    │   │  (HandlerThread "work-thread")       │ │  │
+│  │  └─────────────────┘   │  ┌────────────────┐ ┌──────────────┐ │ │  │
+│  │                        │  │RuleCacheManager │ │RulePersist   │ │ │  │
+│  │                        │  │(synchronized)   │ │Manager       │ │ │  │
+│  │                        │  │                 │ │(原子写入)     │ │ │  │
+│  │                        │  ├────────────────┤ ├──────────────┤ │ │  │
+│  │                        │  │ObserverRegistry │ │              │ │ │  │
+│  │                        │  │(RemoteCallback) │ │              │ │ │  │
+│  │                        │  └────────────────┘ └──────────────┘ │ │  │
+│  │                        └────────────────────────────────────────┘ │  │
+│  └────────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │  磁盘 /data/misc/godmode/                                        │  │
+│  │                                                                  │  │
+│  │  toolbar_prefs.json                # 工具栏偏好                     │  │
+│  │  com.example.app/                  # 按包名组织的规则目录            │  │
+│  │  ├── com.example.app.rule         # JSON 规则文件                  │  │
+│  │  ├── 1712345678.webp              # Bitmap 快照 (WebP 80% 质量)    │  │
+│  │  └── ...                          # 更多图片文件                    │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## AIDL 接口设计
+
+### IGodModeManager (服务端接口，15 个方法)
+
+```aidl
+package com.kaisar.xposed.godmode;
+
+import com.kaisar.xposed.godmode.IObserver;
+import com.kaisar.xposed.godmode.rule.AppRules;
+import com.kaisar.xposed.godmode.rule.ActRules;
+import com.kaisar.xposed.godmode.rule.RuleRecord;
+import android.graphics.Bitmap;
+import android.os.ParcelFileDescriptor;
+
+interface IGodModeManager {
+
+    // ── 连接检查 ──
+    boolean hasLight();                              // 检测模块是否激活
+
+    // ── 编辑模式控制 ──
+    void setEditMode(boolean enable);                // 切换编辑模式
+    boolean isInEditMode();                          // 查询编辑模式状态
+
+    // ── 观察者注册 ──
+    void addObserver(String packageName, in IObserver observer);
+    void removeObserver(String packageName, in IObserver observer);
+
+    // ── 规则查询 ──
+    AppRules getAllRules();                          // 全部应用规则
+    ActRules getRules(String packageName);           // 指定包规则
+
+    // ── 规则写入 ──
+    boolean writeRule(String packageName, in RuleRecord viewRule, in Bitmap bitmap);
+    boolean updateRule(String packageName, in RuleRecord viewRule);
+
+    // ── 规则删除 ──
+    boolean deleteRule(String packageName, in RuleRecord viewRule);
+    boolean deleteRules(String packageName);
+
+    // ── 图片文件访问 ──
+    ParcelFileDescriptor openImageFileDescriptor(String filePath);
+    String saveImageFile(String packageName, in Bitmap bitmap);
+
+    // ── 工具栏配置 ──
+    String getToolbarHiddenItems();
+    void setToolbarHiddenItems(String items);
+}
+```
+
+### IObserver (客户端回调，2 个方法)
+
+```aidl
+package com.kaisar.xposed.godmode;
+
+import com.kaisar.xposed.godmode.rule.ActRules;
+
+interface IObserver {
+    void onEditModeChanged(boolean enable);               // 编辑模式变更通知
+    void onViewRuleChanged(String packageName, in ActRules actRules);  // 规则变更通知
+}
+```
+
+### 传输设计要点
+
+| 关注点 | 说明 |
+|--------|------|
+| **Bitmap 传输** | 通过 `in` 方向传递，AIDL 自动序列化到 Parcel。Binder 事务缓冲区有 1MB 限制，大图可能抛出 `TransactionTooLargeException`，由调用方负责缩放 |
+| **RuleRecord 序列化** | 实现 `Parcelable` 接口，37 个字段平铺写入 Parcel，配合 `@SerializedName` 支持 Gson 持久化 |
+| **ActRules 包装** | 本质是 `HashMap<String, List<RuleRecord>>` 的 Parcelable 包装，传输整个 Activity→规则列表映射 |
+| **ParcelFileDescriptor** | 安全地在进程间传递文件句柄，避免整图通过 Binder 传输 |
+| **BadParcelableException** | 客户端捕获 `RuntimeException`，兼容旧版 service 残留的 `ViewRule` 类名，反序列化失败时静默降级 |
+
+---
+
+## RuleServiceServer 中央端点
+
+`RuleServiceServer` 继承 `IGodModeManager.Stub`，是服务端的中央控制器。它在 XServiceManager 注入的 SystemServer 进程中运行，通过 `"godmode"` 名称注册为系统级服务。
+
+### 构造初始化
+
+```java
+public RuleServiceServer(Context context) {
+    mLogger = Logger.getLogger("RuleServiceServer");
+    mContext = context;
+    mPermissionEnforcer = new PermissionEnforcer(context);
+    mCacheManager = new RuleCacheManager(mGson, ...);
+    mOrchestrator = new WorkflowOrchestrator(mGson, ..., mCacheManager,
+        items -> mToolbarHiddenItems = items);
+    Logger.enableFileLog(...);  // system_server 启用文件日志
+    mStarted = true;
+    mLogger.i("GMMService started, loading rules from /data/misc/godmode");
+}
+```
+
+### AIDL 方法实现模式
+
+每个 AIDL 方法在入口处调用 `mPermissionEnforcer.enforcePermission()` 进行权限校验，然后：
+
+- **写操作** → 委托给 `mOrchestrator` 异步处理
+- **查询操作** → 直接从 `mCacheManager` 读取缓存
+
+```
+┌─ AIDL 方法入口
+│
+├─ enforcePermission()  ← 权限校验（Binder 调用线程）
+│   └─ 通过 ──▶ 业务逻辑
+│   └─ 拒绝 ──▶ 抛 SecurityException
+│
+├─ 写操作 (writeRule / deleteRule 等)
+│   └─ mOrchestrator.handleXxx()  ← 异步到 work-thread
+│
+└─ 查询操作 (getRules / getAllRules 等)
+    └─ mCacheManager.getXxx()  ← 直接读缓存
+```
+
+---
+
+## WorkflowOrchestrator Handler 编排
+
+`WorkflowOrchestrator` 是整个服务端的异步调度核心。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。
+
+### 消息代码表（9 种）
+
+| 常量 | 值 | 用途 |
+|------|-----|------|
+| `LOAD_RULES` | `0x00001` | 启动时加载磁盘规则 |
+| `WRITE_RULE` | `0x00002` | 新增/覆盖规则 |
+| `DELETE_RULE` | `0x00004` | 单条规则删除 |
+| `DELETE_RULES` | `0x00008` | 清空某包全部规则 |
+| `UPDATE_RULE` | `0x00010` | 更新规则（不含图片） |
+| `CLEAN_OBSERVERS` | `0x00020` | 清理死亡观察者 |
+| `CLEAN_ORPHANS` | `0x00040` | 清理孤儿图片 |
+| `UPDATE_IMAGE_PATH` | `0x00080` | 更新图片路径 |
+| `MSG_DEBOUNCE_WRITE` | `0x1000` | 防抖持久化写入（来自 RulePersistManager） |
+
+### writeRuleAsync 两步流程
+
+```
+writeRuleAsync(packageName, viewRule, snapshot)
+  │
+  ├─ 步骤1（同步，调用线程）:
+  │   └─ mCacheManager.applyRuleToCache()
+  │       ├─ 内存中写入/覆盖规则
+  │       ├─ 记录旧图片路径（用于后续清理）
+  │       └─ 返回 JSON 序列化和快照
+  │
+  └─ 步骤2（异步，Handler 消息）:
+      └─ mHandle.obtainMessage(WRITE_RULE, writeMsg).sendToTarget()
+          │
+          └─ handleWriteRule() [work-thread 上执行]
+              │
+              ├─ 带快照:
+              │   ├─ 删除旧图片文件
+              │   ├─ 保存新 Bitmap 为 .webp
+              │   ├─ UPDATE_IMAGE_PATH 链式消息
+              │   │   ├─ 更新缓存中的 imagePath
+              │   │   ├─ 通知观察者
+              │   │   └─ safePersistRules() 持久化 JSON
+              │   └─ scheduleOrphanCleanup() 调度孤儿清理
+              │
+              └─ 无快照:
+                  ├─ 通知观察者
+                  ├─ safePersistRules() 持久化 JSON
+                  └─ scheduleOrphanCleanup() 调度孤儿清理
+```
+
+这种两步设计确保：
+- **同步步骤**让调用方能立即看到缓存变化（写后读一致性）
+- **异步步骤**将耗时的文件 I/O 和 IPC 通知从调用线程剥离，避免阻塞 Binder 线程
+
+---
+
+## RuleCacheManager 线程安全
+
+`RuleCacheManager` 使用 `synchronized` 关键字对 `mAppRulesCache` 的所有 CRUD 操作加锁。
+
+### 同步锁范围
+
+```java
+synchronized (mAppRulesCache) {
+    // 完整的事务性操作：查找 → 修改 → 序列化 → 快照
+}
+```
+
+锁定范围是整个事务操作（非单方法），确保多步操作的原子性。
+
+### 防御性拷贝
+
+所有查询方法返回的都是副本而非内部引用：
+
+```java
+ActRules getRules(String packageName) {
+    synchronized (mAppRulesCache) {
+        return mAppRulesCache.containsKey(packageName)
+                ? mAppRulesCache.get(packageName)  // get 内部也是 copy
+                : new ActRules();
+    }
+}
+```
+
+- `getAllRules()` → 返回 `new AppRules()` + `putAll()` 填充
+- `snapshotActRules()` → 创建 `ArrayList<RuleRecord>` 副本
+
+### isSameViewAs 识别逻辑
+
+定义在 `RuleFields.java` 中，用于判断两条规则是否指向同一个 View：
+
+```java
+default boolean isSameViewAs(RuleFields other) {
+    if (!nullableEquals(getActivityClass(), other.getActivityClass())) return false;
+    if (!nullableEquals(getViewClass(), other.getViewClass())) return false;
+
+    if (isRepeatable() && other.isRepeatable()) {
+        return Arrays.equals(getItemPath(), other.getItemPath());
+    }
+    return Arrays.equals(getDepth(), other.getDepth());
+}
+```
+
+`depth` 和 `itemPath` 是规则在视图树中的坐标，可能因视图树变化而过期。
+
+---
+
+## RulePersistManager 原子写入
+
+### 原子写入流程
+
+```
+doPersist(packageName, json)
+  │
+  ├─ 确保目录 /data/misc/godmode/{package}/ 存在
+  ├─ 写入临时文件 {package}.rule.tmp
+  ├─ tmpFile.renameTo(ruleFile)  ← 关键：原子重命名
+  │   └─ renameTo 失败 → 删除 tmp 并抛异常
+  └─ setPermissions(0666)        ← 保证跨进程可读
+```
+
+### 300ms 防抖合并
+
+当大量规则变更在短时间内触发时，只有最后一次变更会被持久化：
+
+```
+safePersistRules(packageName, json)
+  │
+  ├─ synchronized (mPendingWrites):
+  │   ├─ 如果已存在待写入队列 → 更新 JSON，调度防抖消息
+  │   └─ 否则 → 加入队列，直接执行 doPersist()
+  │
+  └─ scheduleDebouncedWrite():
+      ├─ mHandle.removeMessages(MSG_DEBOUNCE_WRITE, packageName)
+      └─ mHandle.sendMessageDelayed(..., 300ms)
+```
+
+`mPendingWrites` 使用 `WeakHashMap<String, String>`，键为包名，值为最新 JSON。
+
+### HARDWARE 到 ARGB_8888 转换
+
+`HARDWARE` 格式的 Bitmap 不能直接压缩为文件，必须先转换：
+
+```
+saveBitmap(bitmap, dir)
+  │
+  ├─ 如果 bitmap.getConfig() == HARDWARE:
+  │   ├─ Bitmap.createBitmap(width, height, ARGB_8888)
+  │   └─ Canvas.drawBitmap() 渲染到新 Bitmap
+  │
+  ├─ 写入 WebP 80% 质量
+  └─ 文件名基于 System.currentTimeMillis() 时间戳
+```
+
+写入完成后用 `CommonUtils.recycleNullableBitmap()` 回收临时 Bitmap。
+
+### 路径穿越验证
+
+```java
+boolean isValidImagePath(String filePath) {
+    try {
+        return new File(filePath).getCanonicalPath()
+                .startsWith(new File(getBaseDir()).getCanonicalPath())
+                && filePath.endsWith(IMAGE_FILE_SUFFIX);
+    } catch (IOException e) {
+        return false;
+    }
+}
+```
+
+双重检查：
+1. `getCanonicalPath()` 解析符号链接和 `..` 后以 GodMode 数据目录为前缀
+2. 文件名以 `.webp` 结尾
+
+防止恶意客户端通过 `openImageFileDescriptor()` 读取系统其他目录的文件。
+
+---
+
+## ObserverRegistry 观察者管理
+
+`ObserverRegistry` 使用 Android 原生 `RemoteCallbackList<ObserverProxy>` 管理跨进程观察者。
+
+### ObserverProxy 包装
+
+```java
+static final class ObserverProxy implements IObserver {
+    final String packageName;  // 包名，用于广播过滤
+    final IObserver observer;  // 真实观察者句柄（Binder 代理）
+}
+```
+
+### 包名过滤广播
+
+遍历观察者时，只通知包名匹配的接收方：
+
+```java
+void notifyObserverRuleChanged(String packageName, ActRules actRules) {
+    forEachLiveObserver((proxy) -> {
+        if (TextUtils.equals(proxy.packageName, packageName)
+                || TextUtils.equals(proxy.packageName, "*")) {
+            proxy.observer.onViewRuleChanged(packageName, actRules);
+        }
+    });
+}
+```
+
+`"*"` 包名用于 GodMode 自身的管理界面，可接收所有应用的事件。
+
+### 60s 死观察者清理
+
+通过 `pingBinder()` 检查 Binder 代理是否存活：
+
+```
+cleanDeadObservers()  [每 60 秒执行]
+  │
+  ├─ synchronized (mRemoteCallbackList):
+  │   ├─ beginBroadcast()
+  │   ├─ 遍历所有 ObserverProxy:
+  │   │   └─ pingBinder() == false → unregister() 移除
+  │   └─ finishBroadcast()
+  │
+  └─ 首次注册时调度清理消息，之后每 60 秒自动执行
+```
+
+---
+
+## RuleServiceClient DCL 单例
+
+Client 端的服务代理，采用 Double-Checked Locking 单例模式。
+
+### 单例实现
+
+```java
+public static RuleServiceClient getDefault() {
+    RuleServiceClient result = instance;
+    if (result == null) {
+        synchronized (RuleServiceClient.class) {
+            result = instance;
+            if (result == null) {
+                IBinder service = XServiceManager.getService("godmode");
+                if (service != null) {
+                    result = new RuleServiceClient(IGodModeManager.Stub.asInterface(service));
+                } else {
+                    result = new RuleServiceClient(new IGodModeManager.Default());
+                }
+                instance = result;
+            }
+        }
+    }
+    return result;
+}
+```
+
+### 降级策略
+
+当 `XServiceManager.getService("godmode")` 返回 null（服务未启动或 Xposed 未加载），使用 `IGodModeManager.Default()` 空实现。每个方法返回默认值（false、空集合、null），让上层调用无需判空。
+
+```
+XServiceManager.getService("godmode")
+  │
+  ├─ IBinder != null
+  │   └─ IGodModeManager.Stub.asInterface(service)  ← 正常代理
+  │
+  └─ IBinder == null
+      └─ new IGodModeManager.Default()  ← 空实现降级
+```
+
+### BadParcelableException 向前兼容
+
+```java
+public AppRules getAllRules() {
+    try {
+        return mGMM.getAllRules();
+    } catch (RemoteException e) {
+        ...
+    } catch (RuntimeException e) {
+        // ViewRule → RuleRecord 重命名后，旧服务实例可能反序列化失败
+        return new AppRules();
+    }
+}
+```
+
+捕获 `RuntimeException` 以兼容旧版 service 残留的 `ViewRule` 类名。当服务端返回包含旧的 `ViewRule` 类的 Parcel 时，Parceable 反序列化会抛 `BadParcelableException`，此处静默降级。
+
+---
+
+## PermissionEnforcer
+
+验证 IPC 调用方的身份，防止未授权的 App 访问 GodMode 的规则数据。
+
+### 校验原理
+
+```java
+boolean checkPermission(String permPackage) {
+    int callingUid = Binder.getCallingUid();              // 获取调用方 UID
+    String[] packagesForUid = mContext.getPackageManager() // UID → 包名映射
+            .getPackagesForUid(callingUid);
+    return packagesForUid != null && Arrays.asList(packagesForUid).contains(permPackage);
+}
+```
+
+`Binder.getCallingUid()` 获取的是 IPC 调用发起方的 UID，而非服务进程自身的 UID，确保调用方身份无法伪造。
+
+### 双模式校验
+
+| 模式 | 方法 | 用途 | 校验目标 |
+|------|------|------|----------|
+| 单包名 | `enforcePermission(String message)` | 管理员操作 | 仅允许 GodMode 自身包名 (`com.viewblocker.jrsen`) |
+| 多包名 | `enforcePermission(String[] permPackages, String message)` | 应用规则操作 | 允许目标 App 或 GodMode 自身 |
+
+---
+
+## ServiceObserver 主线程桥接
+
+`ServiceObserver` 实现 `IObserver.Stub`，将 Binder 线程回调桥接到主线程。
+
+```java
+public final class ServiceObserver extends IObserver.Stub implements Handler.Callback {
+    private final Handler mHandler = new Handler(Looper.getMainLooper(), this);
+
+    @Override
+    public void onViewRuleChanged(String packageName, ActRules actRules) {
+        mHandler.obtainMessage(ACTION_VIEW_RULES_CHANGED, actRules).sendToTarget();
+    }
+
+    @Override
+    public boolean handleMessage(Message msg) {
+        if (msg.what == ACTION_EDIT_MODE_CHANGED) {
+            HookLauncher.notifyEditModeChanged((Boolean) msg.obj);
+        } else if (msg.what == ACTION_VIEW_RULES_CHANGED) {
+            HookLauncher.notifyViewRulesChanged((ActRules) msg.obj);
+        }
+        return true;
+    }
+}
+```
+
+`IObserver.Stub` 在 Binder 线程池中接收回调，`Handler(Looper.getMainLooper())` 确保 `HookLauncher` 的状态更新在主线程完成，避免 UI 操作的线程安全问题。
+
+---
+
+## 文件存储结构
+
+```
+/data/misc/godmode/
+├── toolbar_prefs.json                     # 工具栏偏好（JSON）
+├── godmodepro-system_server.log           # SystemServer 进程日志
+├── godmodepro-system_server.log.1         # 日志轮转（2MB × 3 份）
+├── com.example.app/                       # 目标应用包名目录
+│   ├── com.example.app.rule              # JSON 规则文件
+│   ├── 1712345678.webp                   # 屏蔽快照截图 (WebP 80%)
+│   ├── 1712345679.webp                   # 修改替换图片
+│   └── ...
+├── com.kaisar.xposed.godmode/            # GodMode UI 自身
+│   ├── ...                               
+│   └── ...
+└── ...
+```
+
+### 规则文件格式
+
+规则以 JSON 格式存储在 `.rule` 文件中，每条 `RuleRecord` 包含 37 个字段，涵盖：
+
+- **规则标识**: `ruleTag`, `label`, `packageName`, `versionCode`
+- **视图坐标**: `depth[]`, `itemPath[]`, `activityClass`, `viewClass`
+- **匹配配置**: `matchMode`, `matchThreshold`
+- **修改参数**: `modWidth`, `modHeight`, `modAlpha`, `modText` 等
+- **图片引用**: `imagePath` 指向 `.webp` 文件
+
+### 数据加载流程
+
+```
+RuleServiceServer 构造时:
+  └─ WorkflowOrchestrator 构造 → sendEmptyMessage(LOAD_RULES)
+       └─ RulePersistManager.loadRuleData()
+            ├─ 扫描 /data/misc/godmode/ 目录
+            ├─ 读取每个子目录下的 .rule 文件
+            ├─ Gson 反序列化为 ActRules
+            ├─ 清理空规则列表和空目录
+            └─ 放入 RuleCacheManager 缓存
+```
+
+---
+
+## 孤儿图片清理
+
+每 120 秒自动执行一次 `cleanAllOrphanImages()`，防止磁盘上堆积未被引用的图片文件。
+
+```
+cleanAllOrphanImages():
+  │
+  ├─ 扫描 /data/misc/godmode/{pkg}/ 下的所有 .webp 文件
+  ├─ 对比 RuleCacheManager 缓存中引用的图片路径集合
+  └─ 删除磁盘上存在但未被任何规则引用的 .webp 文件
+```
+
+### 防重复调度
+
+```java
+// mOrphanCleanPending 布尔标记防止重复调度
+if (!mOrphanCleanPending) {
+    mOrphanCleanPending = true;
+    mHandle.sendEmptyMessageDelayed(CLEAN_ORPHANS, 120_000);
+}
+```
+
+每次规则变更后延迟 2 分钟触发，清理完成后重置标记。
+
+---
+
+## 关键类索引
+
+| 类名 | 角色 | 所在模块 |
+|------|------|----------|
+| `RuleServiceServer` | AIDL Stub 实现，服务端中央控制器 | app |
+| `RuleServiceClient` | DCL 单例，客户端代理 | app |
+| `WorkflowOrchestrator` | Handler 异步编排调度 | app |
+| `RuleCacheManager` | synchronized 内存缓存 | app |
+| `RulePersistManager` | 原子写入 + JSON/Bitmap 持久化 | app |
+| `ObserverRegistry` | RemoteCallbackList 跨进程观察者 | app |
+| `PermissionEnforcer` | UID 校验 | app |
+| `ServiceObserver` | 主线程桥接 | app |
+| `IGodModeManager` | AIDL 服务接口 (15 方法) | app/aidl |
+| `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
+| `XServiceManager` | 系统服务注入框架 | libxservicemanager |
+| `RuleRecord` | Parcelable + Gson 规则数据 (37 字段) | app |
+| `Logger` | 日志工具类 | engine |
