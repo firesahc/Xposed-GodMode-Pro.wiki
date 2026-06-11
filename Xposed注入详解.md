@@ -425,7 +425,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
-│                     GodModePro 生命周期与 Hook 架构总图                        │
+│                     GodModePro 生命周期与 Hook 架构总图                    │
 └───────────────────────────────────────────────────────────────────────────┘
 
  Zygote 阶段:
@@ -477,15 +477,15 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  └──────────────────────────────────────────────┘
 
  规则变更流程:
- ┌────────────────┐  ┌──────────────────┐  ┌──────────────┐
- │  system_server │  │  ServiceObserver │  │  EventBus    │
- │  推送新规则     │──→│  (IPC Binder)    │──→│  post事件     │
- │  (观察者)      │  │  Handler切换线程  │  │  RulesChanged│
- └────────────────┘  └──────────────────┘  └──────┬───────┘
-                                                    │
- ┌───────────────────────────────────────────────────┘
- │
- ▼
+ ┌────────────────┐    ┌──────────────────┐  ┌──────────────┐
+ │  system_server │    │  ServiceObserver │  │  EventBus    │
+ │  推送新规则     │──→│  (IPC Binder)    │──→│  post事件    │
+ │  (观察者)      │    │  Handler切换线程  │  │  RulesChanged│
+ └────────────────┘    └──────────────────┘  └───────┬──────┘
+                                                     │
+                           ┌─────────────────────────┘
+                           │
+                           ▼
  ┌───────────────────────────────────────────────────────┐
  │  LifecycleObserver.onRulesChanged()                   │
  │  ├─ equals 去重                                       │
