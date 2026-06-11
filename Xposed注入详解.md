@@ -111,7 +111,7 @@ private final WeakHashMap<Activity, OnLayoutChangeListener> mActivities = new We
 - **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
 - **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeOnGlobalLayoutListener` 注销监听，同时清理防抖排程。
 
-#### mApplying 防递归标志
+#### mApplying 防递归标志（异步回调版）
 
 ```java
 private volatile boolean mApplying;
@@ -119,15 +119,13 @@ private volatile boolean mApplying;
 void applyRuleIfMatchCondition() {
     if (mApplying) return;   // 防止布局变更→规则应用→触发布局→递归
     mApplying = true;
-    try {
-        // 应用规则...
-    } finally {
-        mApplying = false;
-    }
+    ViewController.applyRuleBatch(decorView, activityRules, () -> {
+        mApplying = false;   // 异步全链路完成后才释放
+    });
 }
 ```
 
-`mApplying` 是一个 `volatile boolean` 标志，确保 `onGlobalLayout` 回调中不会因规则应用触发布局变化而递归调用 `applyRuleIfMatchCondition`。
+`mApplying` 不再使用 `try-finally` 同步释放，改为通过回调在异步匹配→执行的完整链路完成后才置 `false`。防止在 `ThreadPools.GENERAL` 匹配阶段尚未完成时重复触发。
 
 #### WeakReference<Activity>
 
@@ -325,16 +323,46 @@ RuleRecord (app模块)
 - `MatchSpec`：纯匹配字段（activityClass, viewClass, resourceName, depth, itemPath 等），供 `CompositeMatcher` 匹配用
 - `ActionSpec`：纯动作字段（visibility, modWidth, modHeight, modAlpha, modText, modImagePath, orig*），供 `RuleApplier` 应用/撤销用
 
-### 规则匹配策略
+### 规则匹配策略（异步两阶段 + 批量匹配）
 
 ```java
-// 非 repeatable：策略链匹配
-View view = getMatcher().matchView(decorView, engineRule.getMatchSpec());
-// 先按 resourceId → depth 路径 → isStructuralMatch 验证
+// applyRuleBatch 为异步两阶段：
+//   阶段1: ThreadPools.GENERAL 执行匹配
+//   阶段2: MAIN_HANDLER.post() 执行 applyRule
 
-// repeatable：对匹配条件进行全树遍历，返回所有匹配 View
-List<View> views = getMatcher().matchAllViews(decorView, engineRule.getMatchSpec());
-// 仅处理 RecyclerView item 路径匹配
+void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComplete) {
+    ThreadPools.GENERAL.execute(() -> {
+        // === 阶段 1：异步匹配 ===
+        List<RuleMatchSpec> engineRules = rules.stream()
+            .map(RuleMapper::toEngine).collect(toList());
+
+        // repeatable 规则 → 批量匹配（单次树遍历）
+        List<RuleMatchSpec> batchSpecs = engineRules.stream()
+            .filter(RuleMatchSpec::isRepeatable).collect(toList());
+        List<View> batchMatchRoots = new ArrayList<>();
+        if (!batchSpecs.isEmpty()) {
+            batchMatchRoots.add(decorView);
+            // collectRecyclerViews 被复用共享
+        }
+        List<MatchTask> tasks = getMatcher().matchAllViewsBatch(
+            decorView, batchSpecs, batchMatchRoots);
+
+        // 非 repeatable 规则 → 逐条匹配
+        for (RuleMatchSpec spec : nonRepeatableSpecs) {
+            View view = getMatcher().matchView(decorView, spec);
+            if (view != null) tasks.add(new MatchTask(spec, view));
+        }
+
+        // === 阶段 2：主线程应用 ===
+        List<MatchTask> finalTasks = new ArrayList<>(tasks);
+        MAIN_HANDLER.post(() -> {
+            for (MatchTask task : finalTasks) {
+                applyRule(task.spec, task.view);
+            }
+            if (onComplete != null) onComplete.run();  // 释放 mApplying
+        });
+    });
+}
 ```
 
 ### RemoveApplier
