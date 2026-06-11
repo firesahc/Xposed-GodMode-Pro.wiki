@@ -216,7 +216,7 @@ pluginManagement {
 4. **`RuleMapper.copyTo()`** — 新增映射行：`dst.field = src.getField()`
 5. **按需实现** — `MatchSpec` / `ActionSpec` 工厂方法、`CompositeMatcher` 匹配逻辑、`RuleApplier` 执行逻辑
 
-> 引擎端 (`engine/.../engine/rule/RuleMatchSpec.java`) 的字段总数必须与 app 端保持一致（当前均为 37 字段）。增减字段时同步修改两端。
+> 引擎端 (`engine/.../engine/rule/RuleMatchSpec.java`) 的字段总数必须与 app 端保持一致（当前均为 40 字段）。增减字段时同步修改两端。
 
 #### 新增 IPC 方法
 

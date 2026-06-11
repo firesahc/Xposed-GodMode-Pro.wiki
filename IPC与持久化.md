@@ -122,7 +122,7 @@ interface IObserver {
 | 关注点 | 说明 |
 |--------|------|
 | **Bitmap 传输** | 通过 `in` 方向传递，AIDL 自动序列化到 Parcel。Binder 事务缓冲区有 1MB 限制，大图可能抛出 `TransactionTooLargeException`，由调用方负责缩放 |
-| **RuleRecord 序列化** | 实现 `Parcelable` 接口，37 个字段平铺写入 Parcel，配合 `@SerializedName` 支持 Gson 持久化 |
+| **RuleRecord 序列化** | 实现 `Parcelable` 接口，40 个字段平铺写入 Parcel，配合 `@SerializedName` 支持 Gson 持久化 |
 | **ActRules 包装** | 本质是 `HashMap<String, List<RuleRecord>>` 的 Parcelable 包装，传输整个 Activity→规则列表映射 |
 | **ParcelFileDescriptor** | 安全地在进程间传递文件句柄，避免整图通过 Binder 传输 |
 | **BadParcelableException** | 客户端捕获 `RuntimeException`，兼容旧版 service 残留的 `ViewRule` 类名，反序列化失败时静默降级 |
@@ -176,7 +176,7 @@ public RuleServiceServer(Context context) {
 
 `WorkflowOrchestrator` 是整个服务端的异步调度核心。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。
 
-### 消息代码表（9 种）
+### 消息代码表（8 种）
 
 | 常量 | 值 | 用途 |
 |------|-----|------|
@@ -187,43 +187,37 @@ public RuleServiceServer(Context context) {
 | `UPDATE_RULE` | `0x00010` | 更新规则（不含图片） |
 | `CLEAN_OBSERVERS` | `0x00020` | 清理死亡观察者 |
 | `CLEAN_ORPHANS` | `0x00040` | 清理孤儿图片 |
-| `UPDATE_IMAGE_PATH` | `0x00080` | 更新图片路径 |
 | `MSG_DEBOUNCE_WRITE` | `0x1000` | 防抖持久化写入（来自 RulePersistManager） |
 
-### writeRuleAsync 两步流程
+### writeRuleAsync 两路分支（去链式消息）
 
 ```
 writeRuleAsync(packageName, viewRule, snapshot)
   │
-  ├─ 步骤1（同步，调用线程）:
-  │   └─ mCacheManager.applyRuleToCache()
-  │       ├─ 内存中写入/覆盖规则
-  │       ├─ 记录旧图片路径（用于后续清理）
-  │       └─ 返回 JSON 序列化和快照
+  ├─ 带快照分支:
+  │   └─ 直接通过 Handler 发送 WRITE_RULE 消息
+  │       └─ handleWriteRule() [work-thread 上执行]
+  │           ├─ 1. 查询缓存中旧 imagePath（只读）
+  │           ├─ 2. 删除旧图片文件
+  │           ├─ 3. I/O: 保存新 Bitmap 为 .webp ← 失败则 return（缓存未修改，无需回滚）
+  │           ├─ 4. 成功 → 更新缓存（applyRuleToCache，含新 imagePath）
+  │           ├─ 5. 通知观察者 + safePersistRules() 持久化 JSON
+  │           └─ 6. scheduleOrphanCleanup() 调度孤儿清理
   │
-  └─ 步骤2（异步，Handler 消息）:
-      └─ mHandle.obtainMessage(WRITE_RULE, writeMsg).sendToTarget()
-          │
-          └─ handleWriteRule() [work-thread 上执行]
-              │
-              ├─ 带快照:
-              │   ├─ 删除旧图片文件
-              │   ├─ 保存新 Bitmap 为 .webp
-              │   ├─ UPDATE_IMAGE_PATH 链式消息
-              │   │   ├─ 更新缓存中的 imagePath
-              │   │   ├─ 通知观察者
-              │   │   └─ safePersistRules() 持久化 JSON
-              │   └─ scheduleOrphanCleanup() 调度孤儿清理
-              │
-              └─ 无快照:
-                  ├─ 通知观察者
-                  ├─ safePersistRules() 持久化 JSON
-                  └─ scheduleOrphanCleanup() 调度孤儿清理
+  └─ 无快照分支:
+      ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
+      └─ Handler → handleWriteRule() [work-thread]
+          ├─ 通知观察者
+          ├─ safePersistRules() 持久化 JSON
+          └─ scheduleOrphanCleanup() 调度孤儿清理
 ```
 
-这种两步设计确保：
-- **同步步骤**让调用方能立即看到缓存变化（写后读一致性）
-- **异步步骤**将耗时的文件 I/O 和 IPC 通知从调用线程剥离，避免阻塞 Binder 线程
+**设计要点**：
+
+- **带快照分支**：I/O（saveBitmap）先于缓存更新。如果 saveBitmap 失败，缓存未被修改，无需回滚。消除了旧架构中 saveBitmap 失败后缓存已更新但磁盘无数据的异步链断裂风险
+- **无快照分支**：同步更新缓存（纯内存操作，无失败风险），异步做持久化
+- **旧 UPDATE_IMAGE_PATH 已移除**：原架构走两步链式消息（WRITE_RULE → saveBitmap → UPDATE_IMAGE_PATH → updateCache），其中 UPDATE_IMAGE_PATH 消息被移除，合并为单 handler 执行
+- 所有文件 I/O 和 IPC 通知仍在 work-thread 上执行，不阻塞 AIDL Binder 线程
 
 ---
 
@@ -532,7 +526,7 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 
 ### 规则文件格式
 
-规则以 JSON 格式存储在 `.rule` 文件中，每条 `RuleRecord` 包含 37 个字段，涵盖：
+规则以 JSON 格式存储在 `.rule` 文件中，每条 `RuleRecord` 包含 40 个字段，涵盖：
 
 - **规则标识**: `ruleTag`, `label`, `packageName`, `versionCode`
 - **视图坐标**: `depth[]`, `itemPath[]`, `activityClass`, `viewClass`
@@ -596,5 +590,5 @@ if (!mOrphanCleanPending) {
 | `IGodModeManager` | AIDL 服务接口 (15 方法) | app/aidl |
 | `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
 | `XServiceManager` | 系统服务注入框架 | libxservicemanager |
-| `RuleRecord` | Parcelable + Gson 规则数据 (37 字段) | app |
+| `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |
 | `Logger` | 日志工具类 | engine |
