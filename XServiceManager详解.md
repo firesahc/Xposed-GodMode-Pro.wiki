@@ -109,7 +109,7 @@ private static Object getServiceManagerProxy() {
 
 ### 第二步：createClipboardServiceDelegate()
 
-创建动态代理，拦截 `addService("clipboard")`：
+创建动态代理，拦截 `addService("clipboard")`，其他方法委托回原始 IServiceManager：
 
 ```java
 private static Object createClipboardServiceDelegate(Object serviceManager) {
@@ -118,18 +118,31 @@ private static Object createClipboardServiceDelegate(Object serviceManager) {
         IServiceManagerClass.getClassLoader(),
         new Class[]{IServiceManagerClass},
         (proxy, method, args) -> {
+            final String methodName = method.getName();
             if ("addService".equals(methodName) && DELEGATE_SERVICE.equals(args[0])) {
-                IBinder clipboardService = (IBinder) args[1];
-                IBinder xServiceManagerService = new XServiceManagerService();
-                args[1] = new BinderDelegateService(clipboardService, xServiceManagerService);
+                // ... 包装 clipboard 为 BinderDelegateService
                 initializeRegisteredServices(systemContext);
             }
-            return method.invoke(serviceManager, args);
+            try {
+                return method.invoke(serviceManager, args);
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                // 部分 ROM（MIUI/HyperOS）SELinux 拒绝某些 IServiceManager 方法，
+                // 按返回类型安全降级，避免异常传播导致调用方崩溃
+                if (cause instanceof SecurityException) {
+                    Class<?> retType = method.getReturnType();
+                    if (retType == boolean.class) return Boolean.FALSE;
+                    if (!retType.isPrimitive()) return null;
+                }
+                throw cause;
+            }
         });
 }
 ```
 
 关键拦截逻辑：当系统调用 `addService("clipboard", clipboardBinder)` 时，代理将原始的 clipboard Binder 包装进 `BinderDelegateService`，同时创建 `XServiceManagerService` 实例。此后系统注册的 clipboard 服务实际上是 `BinderDelegateService`，而原始 clipboard 功能被保留。这是整个框架的"寄生"点。
+
+**异常安全**：代理是全拦截（所有 IServiceManager 方法都经过这个 handler），在 MIUI/HyperOS 上 `isDeclared` 等方法的 Binder 事务可能被 SELinux 拒绝。捕获 `SecurityException` 后按返回类型安全降级：`boolean` → `false`、引用类型 → `null`，避免传播异常导致调用方类初始化崩溃。
 
 ### 第三步：installServiceManagerDelegate()
 
@@ -327,6 +340,7 @@ XServiceManager 采用"静默失败"的设计哲学，优先保证系统稳定�
 | 延迟包装失败 | catch Exception，sLog.e，不影响已正常注册的服务 |
 | clipboard 已被其他模块修改 | 自动检测现有 clipboard 并触发 Late Wrapping |
 | /proc/pid/cmdline 不可读 | catch IOException，返回 false |
+| 代理委托时 SELinux 拒接 Binder 事务（SecurityException） | boolean 返回 false，引用类型返回 null，基本类型继续传播 |
 
 ## 日志接入
 
