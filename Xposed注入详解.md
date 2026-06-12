@@ -35,12 +35,20 @@ public void initZygote(StartupParam startupParam) {
 ```
 handleLoadPackage(lpparam)
   │
-  ├─ 包名 == "android" (system_server)
+  ├─ 包名 == "android" & !isFirstApplication
+  │   └─ 输出跳过日志（区分"未激活"与"初始化被跳过"）
+  │
+  ├─ 包名 == "android" & isFirstApplication (system_server)
   │   └─ bootstrapSystemService()
+  │       ├─ XServiceManager.setLogDelegate()    — 桥接日志
   │       ├─ XServiceManager.initForSystemServer()
-  │       │   └─ 劫持 IServiceManager，注入 BinderDelegateService
-  │       └─ XServiceManager.registerService("godmode", RuleServiceServer::new)
-  │           └─ "godmode" 服务注册到 system_server
+  │       │   ├─ 劫持 IServiceManager
+  │       │   ├─ 注入 BinderDelegateService
+  │       │   └─ cacheLateWrappedClipboard()     — 主动缓存 clipboard
+  │       ├─ XServiceManager.registerService("godmode", RuleServiceServer::new)
+  │       │   └─ 注册延迟服务到 SERVICE_FETCHERS
+  │       └─ XServiceManager.flushRegisteredServices()  — 主动触发延迟服务创建
+  │           └─ "godmode" 服务创建并加入 sCache
   │
   └─ 普通应用
       └─ injectIntoTargetApp(lpp, packageName)
@@ -52,11 +60,13 @@ handleLoadPackage(lpparam)
 
 ### "android" 包 → bootstrapSystemService()
 
-当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。调用 `bootstrapSystemService()` 执行系统服务注入：
+当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。首先检查 `isFirstApplication` 标志：如果为 `false`（LSPosed 可能跳过初始化），输出明确警告日志区分"未激活"与"初始化被跳过"两种场景。仅当 `isFirstApplication == true` 时才执行注入：
 
-1. `XServiceManager.initForSystemServer()` — 劫持系统 `IServiceManager`，通过动态代理替换 `clipboard` 服务为 `BinderDelegateService`
-2. `XServiceManager.registerService("godmode", RuleServiceServer::new)` — 向 XServiceManager 注册自定义服务，服务名为 `"godmode"`，工厂类为 `RuleServiceServer`
-3. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
+1. **设置日志委托**：`XServiceManager.setLogDelegate()` 将 XServiceManager 的日志桥接到 `Logger` 系统，同时写入 logcat 和 `godmodepro.log`
+2. **劫持 IServiceManager**：`XServiceManager.initForSystemServer()` 通过动态代理替换系统 `IServiceManager`，安装 proxy 拦截 `addService("clipboard")` 和 `checkService("clipboard")`，并主动调用 `cacheLateWrappedClipboard()` 缓存可能已注册的 clipboard 服务
+3. **注册延迟服务**：`XServiceManager.registerService("godmode", RuleServiceServer::new)` 向 XServiceManager 注册 GodMode 服务工厂，存入 `SERVICE_FETCHERS` 延迟注册表
+4. **主动触发创建**：`XServiceManager.flushRegisteredServices()` 立即获取系统 `Context` 并调用 `initializeRegisteredServices()` 创建所有延迟服务。解决旧方案中 clipboard 已注册导致延迟服务永不创建的竞态问题
+5. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
 
 ### 普通应用 → injectIntoTargetApp()
 
@@ -436,16 +446,23 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  └─────────────────────────────────────┘
 
  handleLoadPackage 分流:
- ┌──────────────────────────────────────────┐
- │  "android" (system_server)               │
- │  → bootstrapSystemService()              │
- │    → XServiceManager.registerService     │
- │      → RuleServiceServer                 │
- │        ├─ RuleCacheManager               │
- │        ├─ RulePersistManager             │
- │        ├─ ObserverRegistry               │
- │        └─ WorkflowOrchestrator           │
- └──────────────────────────────────────────┘
+ ┌─────────────────────────────────────────────────────┐
+ │  "android" & !isFirstApplication                     │
+ │  → 输出跳过日志（区分"未激活"与"初始化被跳过"）       │
+ ├─────────────────────────────────────────────────────┤
+ │  "android" & isFirstApplication (system_server)      │
+ │  → bootstrapSystemService()                          │
+ │    ├─ XServiceManager.setLogDelegate()               │
+ │    ├─ XServiceManager.initForSystemServer()          │
+ │    │  └─ cacheLateWrappedClipboard()                 │
+ │    ├─ XServiceManager.registerService("godmode", ...)│
+ │    └─ XServiceManager.flushRegisteredServices()      │
+ │      → RuleServiceServer                             │
+ │        ├─ RuleCacheManager                           │
+ │        ├─ RulePersistManager                         │
+ │        ├─ ObserverRegistry                           │
+ │        └─ WorkflowOrchestrator                       │
+ └─────────────────────────────────────────────────────┘
                     │
  ┌──────────────────────────────────────┐
  │  普通应用                            │

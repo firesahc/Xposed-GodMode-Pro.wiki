@@ -119,30 +119,47 @@ private static Object createClipboardServiceDelegate(Object serviceManager) {
         new Class[]{IServiceManagerClass},
         (proxy, method, args) -> {
             final String methodName = method.getName();
+            // 1. addService("clipboard") 拦截：包装 clipboard 为 BinderDelegateService
             if ("addService".equals(methodName) && DELEGATE_SERVICE.equals(args[0])) {
-                // ... 包装 clipboard 为 BinderDelegateService
+                IBinder clipboard = (IBinder) args[1];
+                sWrappedClipboard = new BinderDelegateService(clipboard,
+                        new XServiceManagerService());
                 initializeRegisteredServices(systemContext);
+            }
+            // 2. checkService("clipboard") 拦截：优先返回本地缓存的包装实例
+            if ("checkService".equals(methodName) && args.length > 0
+                    && DELEGATE_SERVICE.equals(args[0])) {
+                IBinder real = sWrappedClipboard;
+                if (real != null) {
+                    sLog.d(TAG, "checkService clipboard hit cached wrapped instance");
+                    return real;
+                }
             }
             try {
                 return method.invoke(serviceManager, args);
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause();
-                // 部分 ROM（MIUI/HyperOS）SELinux 拒绝某些 IServiceManager 方法，
-                // 按返回类型安全降级，避免异常传播导致调用方崩溃
                 if (cause instanceof SecurityException) {
                     Class<?> retType = method.getReturnType();
+                    sLog.w(TAG, "proxy call " + method.getName()
+                            + " denied by SELinux, returning safe default for "
+                            + retType.getSimpleName());
                     if (retType == boolean.class) return Boolean.FALSE;
+                    if (retType == void.class) return null;
                     if (!retType.isPrimitive()) return null;
                 }
+                sLog.w(TAG, "proxy call " + method.getName() + " failed", cause);
                 throw cause;
             }
         });
 }
 ```
 
-关键拦截逻辑：当系统调用 `addService("clipboard", clipboardBinder)` 时，代理将原始的 clipboard Binder 包装进 `BinderDelegateService`，同时创建 `XServiceManagerService` 实例。此后系统注册的 clipboard 服务实际上是 `BinderDelegateService`，而原始 clipboard 功能被保留。这是整个框架的"寄生"点。
+**addService 拦截**：当系统调用 `addService("clipboard", clipboardBinder)` 时，代理将原始的 clipboard Binder 包装进 `BinderDelegateService`，同时创建 `XServiceManagerService` 实例。此后系统注册的 clipboard 服务实际上是 `BinderDelegateService`，而原始 clipboard 功能被保留。这是整个框架的"寄生"点。
 
-**异常安全**：代理是全拦截（所有 IServiceManager 方法都经过这个 handler），在 MIUI/HyperOS 上 `isDeclared` 等方法的 Binder 事务可能被 SELinux 拒绝。捕获 `SecurityException` 后按返回类型安全降级：`boolean` → `false`、引用类型 → `null`，避免传播异常导致调用方类初始化崩溃。
+**checkService 拦截**：当客户端调用 `checkService("clipboard")` 时，代理优先返回本地缓存的 `sWrappedClipboard`。绕过 SELinux 对 `addService` 的拒绝，确保即使 `addService` 拦截从未触发（clipboard 在代理安装前已注册），`getService("clipboard")` 仍能获取到包装后的 BinderDelegateService。
+
+**异常安全**：代理是全拦截（所有 IServiceManager 方法都经过这个 handler），在 MIUI/HyperOS 上 `isDeclared` 等方法的 Binder 事务可能被 SELinux 拒绝。捕获 `SecurityException` 后按返回类型安全降级：`boolean` → `false`、`void` → `null`、引用类型 → `null`，避免传播异常导致调用方类初始化崩溃。同时输出 warning 日志标记被拒绝的方法名。
 
 ### 第三步：installServiceManagerDelegate()
 
@@ -155,6 +172,44 @@ private static void installServiceManagerDelegate(Object delegate) {
 ```
 
 此后所有通过 `ServiceManager.checkService()` / `getService()` 获取服务的调用都会经过这个代理。
+
+### 第四步：cacheLateWrappedClipboard()
+
+```java
+private static void cacheLateWrappedClipboard() {
+    try {
+        IBinder realClipboard = (IBinder) ServiceManagerReflection.CHECK_SERVICE_METHOD
+                .invoke(null, DELEGATE_SERVICE);
+        if (realClipboard != null && sWrappedClipboard == null) {
+            sWrappedClipboard = new BinderDelegateService(realClipboard,
+                    new XServiceManagerService());
+            sLog.i(TAG, "late wrapped clipboard cached for checkService intercept");
+        }
+    } catch (Exception e) {
+        sLog.w(TAG, "late wrap clipboard cache failed", e);
+    }
+}
+```
+
+在代理安装后立即执行，主动检查 clipboard 是否已在系统 ServiceManager 中注册。
+如果已存在（`installServiceManagerDelegate` 时机晚于 clipboard 注册），则手动创建 `BinderDelegateService` 并缓存到 `sWrappedClipboard`。确保后续 `checkService("clipboard")` 拦截即使在没有触发过 `addService` handler 的情况下也能返回包装实例。
+
+此方法解决了 `addService` 拦截的竞态条件，代替了旧的 `performLateWrappingIfNeeded()` + `addServiceToSM()` 方案。新方案不再尝试通过 `addService` 重新注册 clipboard（SELinux 可能拒绝），而是单纯在本地缓存包装实例，通过 `checkService` 拦截返回。
+
+### initForSystemServer 完整流程
+
+```
+getServiceManagerProxy()        — 反射获取 IServiceManager 单例
+        │
+        ▼
+createClipboardServiceDelegate() — 创建动态代理，拦截 addService/checkService
+        │
+        ▼
+installServiceManagerDelegate()  — 反射替换 sServiceManager 字段
+        │
+        ▼
+cacheLateWrappedClipboard()     — 主动检查 clipboard 并缓存包装实例
+```
 
 ## BinderDelegateService 双路路由架构
 
@@ -237,33 +292,64 @@ private static void initializeRegisteredServices(Context ctx) {
 | 模式 | 优势 | 劣势 | 适用场景 |
 |------|------|------|---------|
 | `addService()` | 立即可用，不依赖初始化时机 | 需自行获取系统 Context | 纯计算服务、无状态服务 |
-| `registerService()` | 延迟创建时可获得系统 Context | 依赖 clipboard 初始化时机 | 需文件 IO、依赖其他系统服务 |
+| `registerService()` | 延迟创建时可获得系统 Context | 依赖 flushRegisteredServices 触发 | 需文件 IO、依赖其他系统服务 |
 
-## 延迟包装机制 (Late Wrapping)
+### 延迟服务触发：flushRegisteredServices()
 
-存在一个竞态条件：当 `installServiceManagerDelegate()` 成功替换了 `sServiceManager` 字段时，系统可能**已经**注册了 clipboard 服务（通过旧的 IServiceManager 实例）。此时代理从未收到过 `addService("clipboard")` 调用，`BinderDelegateService` 没有被创建。
-
-`performLateWrappingIfNeeded()` 解决了这个竞态条件：
+`registerService()` 注册的延迟服务需要合适时机触发创建。旧的实现仅在 proxy 拦截到 `addService("clipboard")` 时才调用 `initializeRegisteredServices()`，存在竞态：如果 clipboard 在 proxy 安装前已注册，延迟服务永不创建。
 
 ```java
-private static void performLateWrappingIfNeeded() {
-    IBinder existingClipboard = checkService(DELEGATE_SERVICE);
-    if (existingClipboard != null) {
-        // clipboard 已经在代理安装前由系统注册了
-        // 需要重新 addService 触发代理拦截
-        addServiceToSM(DELEGATE_SERVICE, existingClipboard);
+public static void flushRegisteredServices() {
+    if (!isSystemServerProcess()) {
+        sLog.w(TAG, "flushRegisteredServices ignored — not system_server");
+        return;
     }
+    Context ctx = getSystemContext();
+    if (ctx == null) {
+        sLog.e(TAG, "flushRegisteredServices: cannot get system context");
+        return;
+    }
+    initializeRegisteredServices(ctx);
+    sLog.i(TAG, "flushRegisteredServices done, cached services: " + sCache.size());
 }
 ```
 
-流程：
+**调用时机**：宿主模块在 `initForSystemServer()` + `registerService()` 全部完成后主动调用一次。例如 GodModePro 的 `HookLauncher.bootstrapSystemService()`：
 
-1. 通过 `checkService("clipboard")` 检测 clipboard 是否已存在
-2. 如果存在（非 null），调用 `addServiceToSM()` 再次注册 clipboard
-3. 这次注册会经过刚安装的代理，代理拦截到 `addService("clipboard", existingClipboard)`，创建 `BinderDelegateService` 并包装
-4. 系统 ServiceManager 中 clipboard 对应的 Binder 被更新为 `BinderDelegateService`，所有后续 clipboard 调用被双路路由处理
+```java
+XServiceManager.initForSystemServer();
+XServiceManager.registerService("godmode",
+        (XServiceManager.ServiceFetcher<Binder>) RuleServiceServer::new);
+XServiceManager.flushRegisteredServices();  // 主动触发延迟服务创建
+```
 
-这种"先安装代理，再触发重新注册"的策略解决了 Android 系统启动时序的不确定性。
+**幂等性**：`initializeRegisteredServices()` 已改为幂等实现，跳过 `sCache` 中已存在的服务。因此 `flushRegisteredServices()` 可安全多次调用，proxy handler 中保留的 `initializeRegisteredServices` 调用作为 fallback 也不会导致重复创建。
+
+## Clipboard 包装时机：双保险策略
+
+`BinderDelegateService` 的创建时机存在一个竞态条件：当 `installServiceManagerDelegate()` 成功替换了 `sServiceManager` 字段时，系统可能**已经**注册了 clipboard 服务（通过旧的 IServiceManager 实例）。此时代理从未收到过 `addService("clipboard")` 调用，`sWrappedClipboard` 保持 null。
+
+XServiceManager 采用双重保障解决此问题：
+
+### 保险一：addService 拦截
+
+当系统**在代理安装之后**调用 `addService("clipboard", clipboardBinder)` 时，代理拦截并创建 `BinderDelegateService`，将 `sWrappedClipboard` 赋值为包装实例。这是最理想的路径。
+
+### 保险二：cacheLateWrappedClipboard (主动缓存)
+
+当系统**在代理安装之前**已完成 clipboard 注册时，`addService` 拦截不会触发。`cacheLateWrappedClipboard()` 在代理安装后立即执行，通过反射直接查询当前 clipboard 服务。如果已存在，手动创建 `BinderDelegateService` 并缓存。
+
+### 保险三：checkService 拦截 (惰性返回)
+
+即使前两道保险的时机都错过（极低概率），当客户端调用 `checkService("clipboard")` 时，代理会检查 `sWrappedClipboard`。如果非 null 则返回缓存包装实例。此机制同时解决了 SELinux 对 `addService` 的拒绝问题：在一些严格 SELinux 策略的 ROM 上（如 MIUI/HyperOS），`addService(void)` 被拒绝会抛 `SecurityException`。新方案不再需要 `addServiceToSM()` 重新注册 clipboard，完全绕过 SELinux 限制。
+
+### 三种路径对比
+
+| 路径 | 触发时机 | 依赖条件 |
+|------|---------|---------|
+| addService 拦截 | 代理安装后，系统注册 clipboard 时 | SELinux 未拒绝 addService |
+| cacheLateWrappedClipboard | 代理安装后立即执行 | clipboard 已存在即可 |
+| checkService 拦截 | 客户端首次查询 clipboard 时 | sWrappedClipboard 已被填充 |
 
 ## 进程验证
 
@@ -337,10 +423,10 @@ XServiceManager 采用"静默失败"的设计哲学，优先保证系统稳定�
 | `getServiceInterface()` 找不到 Stub 类 | catch Exception，返回 null |
 | 服务未注册 | `sCache.get()` 返回 null，reply 中写入 null Binder |
 | 服务创建失败 | catch Exception，sLog.e，跳过该服务 |
-| 延迟包装失败 | catch Exception，sLog.e，不影响已正常注册的服务 |
-| clipboard 已被其他模块修改 | 自动检测现有 clipboard 并触发 Late Wrapping |
+| cacheLateWrappedClipboard 失败 | catch Exception，sLog.w，不影响已正常注册的服务 |
+| flushRegisteredServices 无法获取 Context | sLog.e，return（延迟服务不会在此次创建） |
 | /proc/pid/cmdline 不可读 | catch IOException，返回 false |
-| 代理委托时 SELinux 拒接 Binder 事务（SecurityException） | boolean 返回 false，引用类型返回 null，基本类型继续传播 |
+| 代理委托时 SELinux 拒接 Binder 事务（SecurityException） | boolean → false，void → null，引用类型 → null，基本类型继续传播，sLog.w |
 
 ## 日志接入
 
@@ -348,12 +434,43 @@ XServiceManager 默认使用 `android.util.Log` 直调（AOSP 兼容）。宿主
 
 ```java
 public interface LogDelegate {
-    void v(String tag, String msg);
     void d(String tag, String msg);
     void i(String tag, String msg);
     void w(String tag, String msg);
+    void w(String tag, String msg, Throwable tr);
     void e(String tag, String msg);
+    void e(String tag, String msg, Throwable tr);
 }
 ```
 
-GodModePro 在 `HookLauncher.bootstrapSystemService()` 中注入 `Logger` 实现，使 XServiceManager 的日志同时写入 logcat（tag: `XServiceManager`）和 `godmodepro.log` 文件。
+与旧版相比：
+- **移除** `v()`（verbose 级别极少使用）
+- **新增** `w(String, String, Throwable)` 和 `e(String, String, Throwable)` 重载，支持传入异常对象
+- **新增** `e(String, String)` 2 参数重载，便于无需异常时的错误日志
+
+GodModePro 在 `HookLauncher.bootstrapSystemService()` 中注入 `Logger` 实现，使 XServiceManager 的日志同时写入 logcat（tag: `XServiceManager`）和 `godmodepro.log` 文件。注入代码：
+
+```java
+XServiceManager.setLogDelegate(new XServiceManager.LogDelegate() {
+    @Override public void d(String tag, String msg) { Logger.d(tag, msg); }
+    @Override public void i(String tag, String msg) { Logger.i(tag, msg); }
+    @Override public void w(String tag, String msg) { Logger.w(tag, msg); }
+    @Override public void w(String tag, String msg, Throwable tr) { Logger.w(tag, msg, tr); }
+    @Override public void e(String tag, String msg) { Logger.e(tag, msg); }
+    @Override public void e(String tag, String msg, Throwable tr) { Logger.e(tag, msg, tr); }
+});
+```
+
+### IPC 诊断日志全链路（15 个检查点）
+
+| 检查点 | 日志位置 | 日志内容 | 诊断意义 |
+|--------|---------|---------|---------|
+| 1 | `HookLauncher.handleLoadPackage("android")` | `handleLoadPackage skipped — isFirstApplication=false` | 确认 LSPosed 是否触发了 `system_server` 初始化 |
+| 2 | `XServiceManager.initForSystemServer()` | `inject success` | 确认 IServiceManager 代理安装成功 |
+| 3 | `XServiceManager.cacheLateWrappedClipboard()` | `late wrapped clipboard cached` | 确认 clipboard 主动缓存成功 |
+| 4 | `XServiceManager proxy checkService` | `checkService clipboard hit` | 确认 checkService 拦截命中缓存 |
+| 5 | `XServiceManager.flushRegisteredServices()` | `flushRegisteredServices done` | 确认延迟服务已创建 |
+| 6 | `RuleServiceClient.getDefault()` | `connected to godmode service` | 确认客户端成功连接服务 |
+| 7 | `RuleServiceClient.getDefault()` | `godmode service is null` | 诊断代理未安装或服务未创建 |
+
+过滤命令：`adb logcat -s XServiceManager:D HookLauncher:I RuleServiceClient:I`
