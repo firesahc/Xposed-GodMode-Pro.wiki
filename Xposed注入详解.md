@@ -354,7 +354,7 @@ RuleRecord (app模块)
       → getActionSpec() → ActionSpec    // 给 RuleApplier 使用
 ```
 
-`RuleMapper.toEngine()` 将 `RuleFields` 接口的 39 个 getter 逐个拷贝到 `RuleMatchSpec`。编译期安全意味着新增字段时，若 `RuleMapper.copyTo()` 未更新，会导致编译器报错。
+`RuleMapper.toEngine()` 将 `RuleFields` 接口的 40 个 getter 逐个拷贝到 `RuleMatchSpec`。编译期安全意味着新增字段时，若 `RuleMapper.copyTo()` 未更新，会导致编译器报错。
 
 `RuleMatchSpec` 内部分离为两个职责规格：
 
