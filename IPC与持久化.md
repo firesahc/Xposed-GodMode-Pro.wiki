@@ -594,7 +594,7 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 
 - **规则标识**: `ruleTag`, `label`, `packageName`, `versionCode`
 - **视图坐标**: `depth[]`, `itemPath[]`, `activityClass`, `viewClass`
-- **匹配配置**: `matchMode`, `matchThreshold`
+- **匹配配置**: `matchMode`, `viewType`（信息流 itemViewType 过滤，旧名 matchThreshold）
 - **修改参数**: `modWidth`, `modHeight`, `modAlpha`, `modText` 等
 - **图片引用**: `imagePath` 指向 `.webp` 文件
 
