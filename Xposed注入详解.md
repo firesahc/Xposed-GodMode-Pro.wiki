@@ -121,7 +121,7 @@ private final WeakHashMap<Activity, OnLayoutChangeListener> mActivities = new We
 - **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
 - **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeOnGlobalLayoutListener` 注销监听，同时清理防抖排程。
 
-#### mApplying 防递归标志（异步回调版）
+#### mApplying 防递归标志
 
 ```java
 private volatile boolean mApplying;
@@ -130,12 +130,12 @@ void applyRuleIfMatchCondition() {
     if (mApplying) return;   // 防止布局变更→规则应用→触发布局→递归
     mApplying = true;
     ViewController.applyRuleBatch(decorView, activityRules, () -> {
-        mApplying = false;   // 异步全链路完成后才释放
+        mApplying = false;   // 匹配+应用全链路完成后才释放
     });
 }
 ```
 
-`mApplying` 不再使用 `try-finally` 同步释放，改为通过回调在异步匹配→执行的完整链路完成后才置 `false`。防止在 `ThreadPools.GENERAL` 匹配阶段尚未完成时重复触发。
+`mApplying` 通过 `onComplete` 回调释放，保证匹配→应用的完整链路完成后才置 `false`，防止布局重入。
 
 #### WeakReference<Activity>
 
@@ -333,45 +333,33 @@ RuleRecord (app模块)
 - `MatchSpec`：纯匹配字段（activityClass, viewClass, resourceName, depth, itemPath 等），供 `CompositeMatcher` 匹配用
 - `ActionSpec`：纯动作字段（visibility, modWidth, modHeight, modAlpha, modText, modImagePath, orig*），供 `RuleApplier` 应用/撤销用
 
-### 规则匹配策略（异步两阶段 + 批量匹配）
+### 规则匹配策略（同步匹配 + 批量匹配）
 
 ```java
-// applyRuleBatch 为异步两阶段：
-//   阶段1: ThreadPools.GENERAL 执行匹配
-//   阶段2: MAIN_HANDLER.post() 执行 applyRule
+// applyRuleBatch 为同步匹配+应用：
+//   所有调用路径（onRulesChanged、onGlobalLayout、decorView.post）均已在主线程上
 
 void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComplete) {
-    ThreadPools.GENERAL.execute(() -> {
-        // === 阶段 1：异步匹配 ===
-        List<RuleMatchSpec> engineRules = rules.stream()
-            .map(RuleMapper::toEngine).collect(toList());
+    // === 同步匹配 ===
+    List<com.kaisar.xposed.godmode.engine.rule.MatchSpec> batchSpecs = ...;
+    if (!batchSpecs.isEmpty()) {
+        Map<Integer, List<View>> batchResults =
+                getMatcher().matchAllViewsBatch(decorView, batchSpecs);
+        // 收集匹配结果
+    }
 
-        // repeatable 规则 → 批量匹配（单次树遍历）
-        List<RuleMatchSpec> batchSpecs = engineRules.stream()
-            .filter(RuleMatchSpec::isRepeatable).collect(toList());
-        List<View> batchMatchRoots = new ArrayList<>();
-        if (!batchSpecs.isEmpty()) {
-            batchMatchRoots.add(decorView);
-            // collectRecyclerViews 被复用共享
-        }
-        List<MatchTask> tasks = getMatcher().matchAllViewsBatch(
-            decorView, batchSpecs, batchMatchRoots);
+    // 非 repeatable 规则 → 逐条 matchView
+    for (RuleRecord rule : rules) {
+        View view = getMatcher().matchView(decorView,
+                toEngineRule(rule).getMatchSpec());
+        if (view != null) pending.add(view);
+    }
 
-        // 非 repeatable 规则 → 逐条匹配
-        for (RuleMatchSpec spec : nonRepeatableSpecs) {
-            View view = getMatcher().matchView(decorView, spec);
-            if (view != null) tasks.add(new MatchTask(spec, view));
-        }
-
-        // === 阶段 2：主线程应用 ===
-        List<MatchTask> finalTasks = new ArrayList<>(tasks);
-        MAIN_HANDLER.post(() -> {
-            for (MatchTask task : finalTasks) {
-                applyRule(task.spec, task.view);
-            }
-            if (onComplete != null) onComplete.run();  // 释放 mApplying
-        });
-    });
+    // === 同步应用 ===
+    for (MatchTask task : pending) {
+        applyRule(task.view, task.rule);
+    }
+    if (onComplete != null) onComplete.run();  // 释放 mApplying
 }
 ```
 
