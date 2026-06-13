@@ -317,12 +317,12 @@ public final class Property<V> {
 
 ### 通知链
 
-`switchProp.set(enable)` 的调用路径（注意 `notifyEditModeChanged` 中先调用 `setDisplay()` 再调 `switchProp.set()`，避免 `setDisplay(false)` 被 `switchProp` 的 `onChange` 覆盖）：
+`switchProp.set(enable)` 的调用路径（注意 `notifyEditModeChanged` 中先设置 `switchProp` 再调 `setDisplay()`，因为 `setDisplay()` 内部检查 `!mSwitchProp.get()` 守卫，若 `switchProp` 未先更新则工具栏无法显示）：
 
 ```
 HookLauncher.notifyEditModeChanged(true)
-  ├─ EditorOrchestrator.setDisplay(true)      // 先更新显示（清除旧覆盖状态）
-  └─ switchProp.set(true)                     // 再设置属性，触发 Property 链
+  ├─ switchProp.set(true)                     // 先设置开关属性，触发 Property 链
+  └─ EditorOrchestrator.setDisplay(true)      // 再更新显示（此时 switchProp 已为 true）
     → notifyPropertyHasChanged(true)
       → for (OnPropertyChangeListener listener : snapshot)
         → EditorOrchestrator.onPropertyChange(true)  // mIsInEditMode = true
