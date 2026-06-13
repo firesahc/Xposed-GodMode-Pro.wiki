@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.0.0, versionCode=41)
+  ├── AboutFragment — 版本信息 (v6.2.0, versionCode=44)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -122,8 +122,8 @@ SettingsActivity
 ### 当前版本
 
 ```
-versionCode: 41
-versionName: 6.0.0
+versionCode: 44
+versionName: 6.2.0
 ```
 
 ### 模块构建
@@ -292,7 +292,7 @@ logcat -s HookLauncher:D | grep "injection complete"
 
 ## 日志系统
 
-项目使用自有的 `Logger` 日志工具类（位于 `engine/.../engine/util/Logger.java`），替代 `XposedBridge.log` 和零散 `android.util.Log` 调用。
+项目使用自有的 `Logger` 日志工具类（位于 `engine/.../engine/util/Logger.java`），替代 `XposedBridge.log` 和零散 `android.util.Log` 调用。Logger 的完整实现细节见 [引擎工具类](引擎工具类)。
 
 ### 日志架构
 
