@@ -290,11 +290,12 @@ public final class Property<V> {
 
 ### 通知链
 
-`switchProp.set(enable)` 的调用路径：
+`switchProp.set(enable)` 的调用路径（注意 `notifyEditModeChanged` 中先调用 `setDisplay()` 再调 `switchProp.set()`，避免 `setDisplay(false)` 被 `switchProp` 的 `onChange` 覆盖）：
 
 ```
 HookLauncher.notifyEditModeChanged(true)
-  → switchProp.set(true)                // AtomicReference.getAndSet + 引用比较
+  ├─ EditorOrchestrator.setDisplay(true)      // 先更新显示（清除旧覆盖状态）
+  └─ switchProp.set(true)                     // 再设置属性，触发 Property 链
     → notifyPropertyHasChanged(true)
       → for (OnPropertyChangeListener listener : snapshot)
         → EditorOrchestrator.onPropertyChange(true)  // mIsInEditMode = true

@@ -174,7 +174,7 @@ public RuleServiceServer(Context context) {
 
 ## WorkflowOrchestrator Handler 编排
 
-`WorkflowOrchestrator` 是整个服务端的异步调度核心。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。
+`WorkflowOrchestrator` 是整个服务端的异步调度核心。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。提供 `shutdown()` 方法用于释放工作线程资源：`removeCallbacksAndMessages(null)` + `quitSafely()`，由 `RuleServiceServer.shutdown()` 委托调用。
 
 ### 消息代码表（8 种）
 
@@ -204,12 +204,13 @@ writeRuleAsync(packageName, viewRule, snapshot)
   │           ├─ 5. 通知观察者 + safePersistRules() 持久化 JSON
   │           └─ 6. scheduleOrphanCleanup() 调度孤儿清理
   │
-  └─ 无快照分支:
-      ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
-      └─ Handler → handleWriteRule() [work-thread]
-          ├─ 通知观察者
-          ├─ safePersistRules() 持久化 JSON
-          └─ scheduleOrphanCleanup() 调度孤儿清理
+       └─ 无快照分支:
+           ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
+           ├─ 同步: 立即删除 cr.oldImagePath（旧截图文件，避免成为孤儿）
+           └─ Handler → handleWriteRule() [work-thread]
+               ├─ 通知观察者
+               ├─ safePersistRules() 持久化 JSON
+               └─ scheduleOrphanCleanup() 调度孤儿清理
 ```
 
 **设计要点**：
@@ -224,6 +225,10 @@ writeRuleAsync(packageName, viewRule, snapshot)
 ## RuleCacheManager 线程安全
 
 `RuleCacheManager` 使用 `synchronized` 关键字对 `mAppRulesCache` 的所有 CRUD 操作加锁。
+
+### 规则替换合并策略
+
+当 `applyRuleToCache()` 找到已存在的规则时（`isSameViewAs()` 匹配），不再直接覆盖替换。如果新规则中 `alias` 为 null 而旧规则中存在，保留旧值的 `alias` 字段，防止因某些路径（如 AIDL 传输）未携带辅助字段导致数据丢失。
 
 ### 同步锁范围
 
@@ -250,7 +255,7 @@ ActRules getRules(String packageName) {
 ```
 
 - `getAllRules()` → 返回 `new AppRules()` + `putAll()` 填充
-- `snapshotActRules()` → 创建 `ArrayList<RuleRecord>` 副本
+- `snapshotActRules()` → `RuleRecord.clone()` 深拷贝（每条规则独立克隆，而非共享引用）
 
 ### isSameViewAs 识别逻辑
 
@@ -302,7 +307,7 @@ safePersistRules(packageName, json)
       └─ mHandle.sendMessageDelayed(..., 300ms)
 ```
 
-`mPendingWrites` 使用 `WeakHashMap<String, String>`，键为包名，值为最新 JSON。
+`mPendingWrites` 使用 `HashMap<String, String>`（曾为 `WeakHashMap`，因弱引用导致防抖队列中包名可能被 GC 回收引发数据丢失，已修复），键为包名，值为最新 JSON。
 
 ### HARDWARE 到 ARGB_8888 转换
 
