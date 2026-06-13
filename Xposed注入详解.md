@@ -94,7 +94,7 @@ private void injectIntoTargetApp(XC_LoadPackage.LoadPackageParam lpp, String pac
 
 ### 1. LifecycleObserver — 生命周期观察者
 
-LifecycleObserver 是整个规则应用的生命周期中枢，204 行代码，管理 Activity 的注册、规则应用、防抖调度和 RecyclerView 动态内容处理。
+LifecycleObserver 是整个规则应用的生命周期中枢，227 行代码，管理 Activity 的注册、规则应用、防抖调度和 RecyclerView 动态内容处理。
 
 **双重角色：**
 
@@ -118,8 +118,35 @@ private final WeakHashMap<Activity, OnLayoutChangeListener> mActivities = new We
 
 #### OnGlobalLayoutListener 注册与注销
 
-- **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
-- **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeOnGlobalLayoutListener` 注销监听，同时清理防抖排程。
+- **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），调用 `getDecorView(activity)` 安全获取 DecorView（含 null 防护和异常捕获），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
+- **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeLayoutListener(activity, listener)` 注销监听（内部检查 `ViewTreeObserver.isAlive()` 防止在已销毁视图树上操作），同时清理防抖排程。
+
+#### 辅助方法（v2.0 新增）
+
+```java
+private static ViewGroup getDecorView(Activity activity) {
+    // null 安全 + 异常捕获，替代原始的裸露 getDecorView() 调用
+    if (activity == null || activity.getWindow() == null) return null;
+    try {
+        return (ViewGroup) activity.getWindow().getDecorView();
+    } catch (Exception e) {
+        return null;
+    }
+}
+
+private static void removeLayoutListener(Activity activity,
+        OnLayoutChangeListener listener) {
+    if (listener == null) return;
+    ViewGroup decorView = getDecorView(activity);
+    if (decorView == null) return;
+    ViewTreeObserver observer = decorView.getViewTreeObserver();
+    if (observer != null && observer.isAlive()) {
+        observer.removeOnGlobalLayoutListener(listener);
+    }
+}
+```
+
+`removeLayoutListener` 的 `isAlive()` 检查防止了 `onDestroy` 时视图树已销毁但仍尝试移除监听器的潜在崩溃。
 
 #### mApplying 防递归标志
 

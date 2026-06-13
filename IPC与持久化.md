@@ -125,7 +125,7 @@ interface IObserver {
 | **RuleRecord 序列化** | 实现 `Parcelable` 接口，40 个字段平铺写入 Parcel，配合 `@SerializedName` 支持 Gson 持久化 |
 | **ActRules 包装** | 本质是 `HashMap<String, List<RuleRecord>>` 的 Parcelable 包装，传输整个 Activity→规则列表映射 |
 | **ParcelFileDescriptor** | 安全地在进程间传递文件句柄，避免整图通过 Binder 传输 |
-| **BadParcelableException** | 客户端捕获 `RuntimeException`，兼容旧版 service 残留的 `ViewRule` 类名，反序列化失败时静默降级 |
+| **BadParcelableException** | 客户端捕获 `RuntimeException` 兜底，服务端 Parcel 反序列化失败（如旧版类名残留）时静默返回空集合。此兜底现为通用安全网，不再关联特定类名迁移 |
 
 ---
 
@@ -242,20 +242,22 @@ synchronized (mAppRulesCache) {
 
 ### 防御性拷贝
 
-所有查询方法返回的都是副本而非内部引用：
+所有查询方法返回的都是深拷贝而非内部引用：
 
 ```java
 ActRules getRules(String packageName) {
     synchronized (mAppRulesCache) {
         return mAppRulesCache.containsKey(packageName)
-                ? mAppRulesCache.get(packageName)  // get 内部也是 copy
+                ? snapshotActRules(mAppRulesCache.get(packageName))
                 : new ActRules();
     }
 }
 ```
 
-- `getAllRules()` → 返回 `new AppRules()` + `putAll()` 填充
-- `snapshotActRules()` → `RuleRecord.clone()` 深拷贝（每条规则独立克隆，而非共享引用）
+- `getAllRules()` → 遍历 `mAppRulesCache` 逐项调用 `snapshotActRules()` 深拷贝（原为 `putAll` 浅拷贝，已被修复）
+- `snapshotActRules()` → `RuleRecord.clone()` 深拷贝每条规则 + null 条目防护
+
+**注意**：旧实现 `getAllRules()` 用 `putAll` 填充副本，内部 `List<RuleRecord>` 引用被共享，调用方可通过返回值修改缓存。当前已全部改为 `snapshotActRules()` 深拷贝。
 
 ### isSameViewAs 识别逻辑
 
@@ -350,7 +352,17 @@ boolean isValidImagePath(String filePath) {
 
 ## ObserverRegistry 观察者管理
 
-`ObserverRegistry` 使用 Android 原生 `RemoteCallbackList<ObserverProxy>` 管理跨进程观察者。
+`ObserverRegistry` 使用 Android 原生 `RemoteCallbackList<ObserverProxy>` 管理跨进程观察者，配合嵌套 `HashMap` 实现**同包名下多观察者**支持。
+
+### 注册表数据结构
+
+```java
+// 旧：HashMap<String, IBinder> — 每个包名只能注册一个观察者
+// 新：HashMap<String, HashMap<IBinder, ObserverProxy>> — 支持多观察者
+private final HashMap<String, HashMap<IBinder, ObserverProxy>> mRegisteredObserverMap;
+```
+
+同包名下允许多个独立 `ObserverProxy` 共存（如多个 `SharedViewModel` 实例）。注册时以 `observer.asBinder()` 为键去重，防止同一观察者重复注册。
 
 ### ObserverProxy 包装
 
@@ -359,6 +371,20 @@ static final class ObserverProxy implements IObserver {
     final String packageName;  // 包名，用于广播过滤
     final IObserver observer;  // 真实观察者句柄（Binder 代理）
 }
+```
+
+### 注册与注销
+
+```java
+addObserver(packageName, observer):
+  ├─ computeIfAbsent 创建包名→ObserverProxy 嵌套映射
+  ├─ IBinder 去重 — 同一观察者重复注册直接 return
+  └─ mRemoteCallbackList.register(proxy)
+
+removeObserver(packageName, observer):
+  ├─ 从嵌套映射中精确移除 observer.asBinder() 对应的 proxy
+  ├─ 包名下无更多观察者时清理空 HashMap 条目
+  └─ mRemoteCallbackList.unregister(proxy)
 ```
 
 ### 包名过滤广播
@@ -376,11 +402,11 @@ void notifyObserverRuleChanged(String packageName, ActRules actRules) {
 }
 ```
 
-`"*"` 包名用于 GodModePro 自身的管理界面，可接收所有应用的事件。
+`"*"` 包名用于 GodModePro 自身的管理界面（`SharedViewModel`），可接收所有应用的事件。
 
 ### 60s 死观察者清理
 
-通过 `pingBinder()` 检查 Binder 代理是否存活：
+通过 `pingBinder()` 检查 Binder 代理是否存活，清理时同步更新嵌套映射结构：
 
 ```
 cleanDeadObservers()  [每 60 秒执行]
@@ -391,68 +417,101 @@ cleanDeadObservers()  [每 60 秒执行]
   │   │   └─ pingBinder() == false → unregister() 移除
   │   └─ finishBroadcast()
   │
-  └─ 首次注册时调度清理消息，之后每 60 秒自动执行
+  └─ 同步更新 mRegisteredObserverMap:
+      ├─ 从嵌套 HashMap 中移除死亡 proxy
+      └─ 包名下无更多观察者时清理空条目
 ```
 
 ---
 
-## RuleServiceClient DCL 单例
+## RuleServiceClient 懒加载 + Binder 重连
 
-Client 端的服务代理，采用 Double-Checked Locking 单例模式。
+Client 端的服务代理，采用 DCL 懒加载 + `ensureService()` 按需重连机制。
 
-### 单例实现
+### 新架构：懒加载 + 自动重连
+
+```
+getDefault()  [DCL 双检锁单例]
+  └─ new RuleServiceClient()
+       └─ ensureService()  ← 首次调用时获取 Service
+            │
+            ├─ 快速路径: mBinder != null && isBinderAlive() → 直接返回
+            │
+            └─ 慢速路径: 同步块内重新获取:
+                 ├─ XServiceManager.getService("godmode")
+                 ├─ null → 返回 FALLBACK（IGodModeManager.Default 静态常量）
+                 ├─ service.linkToDeath(callback)  ← 死亡通知自动清状态
+                 └─ mBinder = service, mGMM = Stub.asInterface(service)
+```
+
+核心改进：
+
+| 旧方案 | 新方案 |
+|--------|--------|
+| 构造函数内一次性获取 Service | `ensureService()` 每次调用前检查 Binder 存活状态 |
+| 服务死亡后永久不可用 | `linkToDeath` 监听死亡，自动标记 `mBinder=null`，下次调用自动重连 |
+| `IGodModeManager.Default` 内联创建 | 静态常量 `FALLBACK` 复用，避免临时对象 |
+| 无 `logError` 死亡检测 | `DeadObjectException` 或 `pingBinder()` 失败时调用 `markServiceDead()` |
+| 无 `removeObserver()` | 新增 `removeObserver()` 方法，支持 ViewModel 生命周期取消注册 |
+
+### 实现要点
 
 ```java
-public static RuleServiceClient getDefault() {
-    RuleServiceClient result = instance;
-    if (result == null) {
-        synchronized (RuleServiceClient.class) {
-            result = instance;
-            if (result == null) {
-                IBinder service = XServiceManager.getService("godmode");
-                if (service != null) {
-                    result = new RuleServiceClient(IGodModeManager.Stub.asInterface(service));
-                } else {
-                    result = new RuleServiceClient(new IGodModeManager.Default());
-                }
-                instance = result;
-            }
+private IGodModeManager ensureService() {
+    // 1. 快速路径（无锁）
+    if (mBinder != null && mBinder.isBinderAlive()) return mGMM;
+
+    // 2. 慢速路径（加锁）
+    synchronized (this) {
+        if (mBinder != null && mBinder.isBinderAlive()) return mGMM;
+
+        IBinder service = XServiceManager.getService("godmode");
+        if (service == null) {
+            mBinder = null; mGMM = null;
+            return FALLBACK;  // 静默降级
         }
+
+        // 3. 注册 Binder 死亡监听
+        service.linkToDeath(() -> {
+            synchronized (this) {
+                if (mBinder == service) { mBinder = null; mGMM = null; }
+            }
+        }, 0);
+
+        mBinder = service;
+        mGMM = IGodModeManager.Stub.asInterface(service);
+        return mGMM;
     }
-    return result;
+}
+
+private void logError(String method, RemoteException e) {
+    // DeadObjectException → Binder 已死，标记重连
+    if (e instanceof DeadObjectException
+            || mBinder == null || !mBinder.isBinderAlive()) {
+        markServiceDead();
+    }
 }
 ```
 
-### 降级策略
+### 新增：removeObserver
 
-当 `XServiceManager.getService("godmode")` 返回 null（服务未启动或 Xposed 未加载），使用 `IGodModeManager.Default()` 空实现。每个方法返回默认值（false、空集合、null），让上层调用无需判空。
-
-```
-XServiceManager.getService("godmode")
-  │
-  ├─ IBinder != null
-  │   └─ IGodModeManager.Stub.asInterface(service)  ← 正常代理
-  │
-  └─ IBinder == null
-      └─ new IGodModeManager.Default()  ← 空实现降级
-```
-
-### BadParcelableException 向前兼容
+`SharedViewModel.onCleared()` 中调用 `removeObserver()` 取消注册，配合 `ObserverRegistry` 多观察者支持，防止 ViewModel 重建导致的 observer 泄漏：
 
 ```java
-public AppRules getAllRules() {
-    try {
-        return mGMM.getAllRules();
-    } catch (RemoteException e) {
-        ...
-    } catch (RuntimeException e) {
-        // ViewRule → RuleRecord 重命名后，旧服务实例可能反序列化失败
-        return new AppRules();
-    }
+// SharedViewModel
+private final IObserver mRuleObserver = new IObserver.Stub() { ... };
+
+@Override
+protected void onCleared() {
+    super.onCleared();
+    RuleServiceClient.getDefault().removeObserver("*", mRuleObserver);
+    // ...
 }
 ```
 
-捕获 `RuntimeException` 以兼容旧版 service 残留的 `ViewRule` 类名。当服务端返回包含旧的 `ViewRule` 类的 Parcel 时，Parceable 反序列化会抛 `BadParcelableException`，此处静默降级。
+### Runtime 异常兜底
+
+`getAllRules()` / `getRules()` 保留 `catch (RuntimeException)` 兜底，当服务端反序列化旧格式 Parcel 失败时（如 `BadParcelableException`），静默返回空集合而非崩溃。此兜底现为通用安全网，不再关联特定类名迁移。
 
 ---
 
@@ -592,6 +651,7 @@ if (!mOrphanCleanPending) {
 | `ObserverRegistry` | RemoteCallbackList 跨进程观察者 | app |
 | `PermissionEnforcer` | UID 校验 | app |
 | `ServiceObserver` | 主线程桥接 | app |
+| `SharedViewModel` | IPC 观察者注册/注销 + 规则数据驱动 UI | app |
 | `IGodModeManager` | AIDL 服务接口 (15 方法) | app/aidl |
 | `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
 | `XServiceManager` | 系统服务注入框架 | libxservicemanager |
