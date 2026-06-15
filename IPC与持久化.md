@@ -290,7 +290,7 @@ doPersist(packageName, json)
   ├─ 写入临时文件 {package}.rule.tmp
   ├─ tmpFile.renameTo(ruleFile)  ← 关键：原子重命名
   │   └─ renameTo 失败 → 删除 tmp 并抛异常
-  └─ setPermissions(0666)        ← 保证跨进程可读
+  └─ setPermissions(0777)              ← 保证跨进程可读写
 ```
 
 ### 300ms 防抖合并

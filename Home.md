@@ -70,7 +70,7 @@
 **排查方式**:
 - 查看模块日志：`logcat -s HookLauncher:D RuleServiceServer:I`
 - 查看全部模块日志：`logcat -s GodModePro:D`（全局开关）
-- 查看 system_server 日志文件：`/data/misc/godmode/godmodepro.log`（自动写入）
+- 查看 system_server 日志文件：`/data/misc/godmode/godmodepro-system_server.log`（自动写入，各进程按进程名独立文件）
 - 确认日志中有 `[GodModePro] injection complete for: com.example.app`
 
 ### 屏蔽后控件恢复

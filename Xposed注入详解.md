@@ -23,12 +23,23 @@ HookLauncher 实现两个接口：
 
 ```java
 public void initZygote(StartupParam startupParam) {
-    ModuleResources.init(startupParam.modulePath,
-            XModuleResources.createInstance(startupParam.modulePath, null));
+    // 通过反射创建 Resources 实例，替代已废弃的 XModuleResources
+    Resources moduleRes = null;
+    try {
+        AssetManager am = AssetManager.class.getDeclaredConstructor().newInstance();
+        Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+        addAssetPath.invoke(am, startupParam.modulePath);
+        moduleRes = new Resources(am, null, null);
+    } catch (Exception e) {
+        Logger.e(TAG, "[HookLauncher] Failed to create module Resources via reflection", e);
+    }
+    ModuleResources.init(startupParam.modulePath, moduleRes);
 }
 ```
 
-`ModuleResources.init()` 内部将模块路径和 `XModuleResources` 实例存入 `GmResources` 静态字段。后续在 `injectIntoTargetApp` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodModePro 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodModePro 的布局和字符串资源（用于显示编辑面板）。
+`ModuleResources.init()` 内部将模块路径和 `Resources` 实例存入 `GmResources` 静态字段。后续在 `injectIntoTargetApp` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodModePro 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodModePro 的布局和字符串资源（用于显示编辑面板）。
+
+> **注意**：旧实现使用 Xposed 框架提供的 `XModuleResources.createInstance()`。该 API 在 Xposed API 89 中被标记为已废弃，因此改为纯反射方案——通过 `AssetManager.class.getDeclaredConstructor().newInstance()` 创建 AssetManager 实例，再反射调用 `addAssetPath()` 添加模块 APK 路径。
 
 ## handleLoadPackage 分流
 
@@ -458,7 +469,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  ┌─────────────────────────────────────┐
  │  HookLauncher.initZygote()          │
  │  → ModuleResources.init()           │
- │    → 保存模块路径 + XModuleResources │
+ │    → 反射创建 AssetManager + Resources │
  └─────────────────────────────────────┘
 
  handleLoadPackage 分流:

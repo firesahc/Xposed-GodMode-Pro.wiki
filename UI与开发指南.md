@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.2.0, versionCode=44)
+  ├── AboutFragment — 版本信息 (v6.2.1, versionCode=45)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -122,8 +122,8 @@ SettingsActivity
 ### 当前版本
 
 ```
-versionCode: 44
-versionName: 6.2.0
+versionCode: 45
+versionName: 6.2.1
 ```
 
 ### 模块构建
@@ -184,7 +184,7 @@ android {
 ```properties
 org.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8
 android.useAndroidX=true
-android.enableJetifier=true
+android.enableJetifier=false
 android.overridePathCheck=true
 android.suppressUnsupportedCompileSdk=35
 ```
@@ -330,7 +330,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 
 ### 文件日志
 
-每进程按进程名写入独立文件（`Logger` 为每进程静态类，通过 `FileWriter(f, true)` 以 `O_APPEND` 模式写入）。
+每进程按进程名写入独立文件（`Logger` 为每进程静态类，通过 `OutputStreamWriter(new FileOutputStream(f, true), StandardCharsets.UTF_8)` 以 `O_APPEND` 模式写入，显式指定 UTF-8 编码避免平台默认编码不一致问题）。
 
 ```
 /data/misc/godmode/
@@ -349,7 +349,9 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | 目标 App | `godmodepro-{包名}.log` | `HookLauncher.injectIntoTargetApp()` |
 | GodModePro UI | `godmodepro-{包名}.log` | 同上 |
 
-**目录与权限:** 首次写入时 `ensureWorldAccessible()` 自动创建 `/data/misc/godmode/` 并设为 0777 权限，各进程各自创建自己的日志文件并设 0777。
+**目录与权限:** 首次写入时 `ensureWorldAccessible()` 自动创建 `/data/misc/godmode/`：
+- 目录设为 owner 可读 + 世界可写/可执行（跨 UID 共享目录创建文件需要）
+- 日志文件设为仅 owner 可读写（0600），各进程只访问自己创建的日志文件
 
 **日志格式:** `MM-dd HH:mm:ss.SSS D/TAG: message`
 
