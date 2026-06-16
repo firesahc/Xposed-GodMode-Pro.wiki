@@ -1,0 +1,55 @@
+# Xposed 钩子清单
+
+模块通过 Xposed 框架在目标应用进程注入以下钩子。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
+
+## 注入点总览
+
+| 目标类 | 方法 | 用途 |
+|--------|------|------|
+| `Activity` | `onCreate(Bundle)` | 注入模块资源、显示编辑面板 |
+| `Activity` | `onResume()` | 记录当前 Activity 引用 |
+| `Activity` | `onPostResume()` | 注册布局变化监听、应用规则 |
+| `Activity` | `onDestroy()` | 清理监听器 |
+| `Activity` | `dispatchKeyEvent(KeyEvent)` | 音量键控制编辑面板 |
+| `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（选择、拖拽移除/修改） |
+| `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
+
+## 注入流程
+
+```
+initZygote()
+  └─ ModuleResources.init() — 准备模块资源 (AssetManager)
+
+handleLoadPackage(lpparam)
+  ├─ "android" & !isFirstApplication
+  │    └─ 输出跳过日志（区分"未激活"与"初始化被跳过"）
+  │
+  ├─ "android" & isFirstApplication (system_server)
+  │    └─ bootstrapSystemService()
+  │        ├─ XServiceManager.setLogDelegate()
+  │        ├─ XServiceManager.initForSystemServer()
+  │        │   └─ cacheLateWrappedClipboard()
+  │        ├─ XServiceManager.registerService("godmode", RuleServiceServer)
+  │        └─ XServiceManager.flushRegisteredServices()
+  │
+  └─ 普通应用 → injectIntoTargetApp()
+       ├─ hookActivityOnResume() — 记录当前 Activity
+       ├─ hookActivityOnCreate() — 注入资源 + 显示面板
+       ├─ registerHooks()
+       │    ├─ LifecycleObserver (Activity 生命周期 + 规则应用)
+       │    ├─ DebugLayoutHook (调试布局边界)
+       │    ├─ TouchHook (触摸事件拦截)
+       │    └─ ActivityKeyHook (音量键事件)
+       └─ registerObserver() — 注册 IPC 观察者
+```
+
+## 四大 Hook 概览
+
+| Hook | 拦截点 | 功能 |
+|------|--------|------|
+| **LifecycleObserver** | `onPostResume` / `onDestroy` | Activity 生命周期监听 + 规则应用/撤销 + EventBus 订阅规则变更 |
+| **DebugLayoutHook** | `SystemProperties.get` / `DisplayProperties.debug_layout` | 调试布局模式，显示视图边界 |
+| **TouchHook** | `View.dispatchTouchEvent` | 触摸事件拦截，转发到编辑器交互系统 |
+| **ActivityKeyHook** | `Activity.dispatchKeyEvent` | 音量键控制编辑面板和节点导航 |
+
+> 每个 Hook 的详细实现和设计决策见 [Xposed注入详解](Xposed注入详解)。
