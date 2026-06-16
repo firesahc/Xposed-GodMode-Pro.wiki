@@ -8,48 +8,48 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                        目标 App 进程 (Client)                             │
 │                                                                          │
-│  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐    │
-│  │ ViewController │   │  RuleServiceClient   │   │IGodModeManager   │    │
-│  │ (UI 编辑)      │──▶│  (DCL 单例)          │──▶│ (Stub.asInterface)│   │
-│  └───────┬───────┘   └──────────────────────┘   └────────┬─────────┘    │
+│  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐     │
+│  │ ViewController│   │  RuleServiceClient   │   │IGodModeManager   │     │
+│  │ (UI 编辑)      │──▶│  (DCL 单例)          │──▶│ (Stub.asInterface)│    │
+│  └───────┬───────┘   └──────────────────────┘   └─────────┬────────┘     │
 │          │                    ▲                           │              │
 │          │                    │                      Binder IPC          │
-│  ┌──────────────┐            │                           │              │
+│  ┌───────────────┐            │                           │              │
 │  │ServiceObserver│────────────┘                           │              │
-│  │(主线程桥接)   │  IObserver (2 回调)                    │              │
-│  └──────────────┘                                         │              │
+│  │(主线程桥接)     │  IObserver (2 回调)                    │              │
+│  └───────────────┘                                        │              │
 └───────────────────────────────────────────────────────────┼──────────────┘
                                                             │
 ┌───────────────────────────────────────────────────────────┼──────────────┐
-│                 SystemServer 进程 (Server)                  │              │
-│                                                            ▼              │
+│                 SystemServer 进程 (Server)                 │             │
+│                                                           ▼              │
 │  ┌────────────────────────────────────────────────────────────────────┐  │
-│  │                      RuleServiceServer                              │  │
-│  │                      (IGodModeManager.Stub)                         │  │
+│  │                      RuleServiceServer                             │  │
+│  │                      (IGodModeManager.Stub)                        │  │
 │  │                                                                    │  │
-│  │  ┌─────────────────┐   ┌────────────────────────────────────────┐ │  │
-│  │  │PermissionEnforcer│   │      WorkflowOrchestrator             │ │  │
-│  │  │(UID→包名校验)    │   │  (HandlerThread "work-thread")       │ │  │
-│  │  └─────────────────┘   │  ┌────────────────┐ ┌──────────────┐ │ │  │
-│  │                        │  │RuleCacheManager │ │RulePersist   │ │ │  │
-│  │                        │  │(synchronized)   │ │Manager       │ │ │  │
-│  │                        │  │                 │ │(原子写入)     │ │ │  │
-│  │                        │  ├────────────────┤ ├──────────────┤ │ │  │
-│  │                        │  │ObserverRegistry │ │              │ │ │  │
-│  │                        │  │(RemoteCallback) │ │              │ │ │  │
-│  │                        │  └────────────────┘ └──────────────┘ │ │  │
-│  │                        └────────────────────────────────────────┘ │  │
+│  │  ┌──────────────────┐  ┌────────────────────────────────────────┐  │  │
+│  │  │PermissionEnforcer│  │      WorkflowOrchestrator              │  │  │
+│  │  │(UID→包名校验)     │  │  (HandlerThread "work-thread")         │  │  │
+│  │  └──────────────────┘  │  ┌─────────────────┐ ┌──────────────┐  │  │  │
+│  │                        │  │RuleCacheManager │ │RulePersist   │  │  │  │
+│  │                        │  │(synchronized)   │ │Manager       │  │  │  │
+│  │                        │  │                 │ │(原子写入)     │  │  │  │
+│  │                        │  ├─────────────────┤ ├──────────────┤  │  │  │
+│  │                        │  │ObserverRegistry │ │              │  │  │  │
+│  │                        │  │(RemoteCallback) │ │              │  │  │  │
+│  │                        │  └─────────────────┘ └──────────────┘  │  │  │
+│  │                        └────────────────────────────────────────┘  │  │
 │  └────────────────────────────────────────────────────────────────────┘  │
 │                                                                          │
-│  ┌──────────────────────────────────────────────────────────────────┐  │
-│  │  磁盘 /data/misc/godmode/                                        │  │
-│  │                                                                  │  │
-│  │  toolbar_prefs.json                # 工具栏偏好                     │  │
-│  │  com.example.app/                  # 按包名组织的规则目录            │  │
-│  │  ├── com.example.app.rule         # JSON 规则文件                  │  │
-│  │  ├── 1712345678.webp              # Bitmap 快照 (WebP 80% 质量)    │  │
-│  │  └── ...                          # 更多图片文件                    │  │
-│  └──────────────────────────────────────────────────────────────────┘  │
+│  ┌──────────────────────────────────────────────────────────────────┐    │
+│  │  磁盘 /data/misc/godmode/                                        │    │
+│  │                                                                 │    │
+│  │  toolbar_prefs.json                # 工具栏偏好                   │    │
+│  │  com.example.app/                  # 按包名组织的规则目录           │    │
+│  │  ├── com.example.app.rule         # JSON 规则文件                 │    │
+│  │  ├── 1712345678.webp              # Bitmap 快照 (WebP 80% 质量)   │    │
+│  │  └── ...                          # 更多图片文件                   │    │
+│  └──────────────────────────────────────────────────────────────────┘    │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -204,13 +204,13 @@ writeRuleAsync(packageName, viewRule, snapshot)
   │           ├─ 5. 通知观察者 + safePersistRules() 持久化 JSON
   │           └─ 6. scheduleOrphanCleanup() 调度孤儿清理
   │
-       └─ 无快照分支:
-           ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
-           ├─ 同步: 立即删除 cr.oldImagePath（旧截图文件，避免成为孤儿）
-           └─ Handler → handleWriteRule() [work-thread]
-               ├─ 通知观察者
-               ├─ safePersistRules() 持久化 JSON
-               └─ scheduleOrphanCleanup() 调度孤儿清理
+  └─ 无快照分支:
+      ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
+      ├─ 同步: 立即删除 cr.oldImagePath（旧截图文件，避免成为孤儿）
+      └─ Handler → handleWriteRule() [work-thread]
+          ├─ 通知观察者
+          ├─ safePersistRules() 持久化 JSON
+          └─ scheduleOrphanCleanup() 调度孤儿清理
 ```
 
 **设计要点**：
@@ -375,7 +375,7 @@ static final class ObserverProxy implements IObserver {
 
 ### 注册与注销
 
-```java
+```
 addObserver(packageName, observer):
   ├─ computeIfAbsent 创建包名→ObserverProxy 嵌套映射
   ├─ IBinder 去重 — 同一观察者重复注册直接 return

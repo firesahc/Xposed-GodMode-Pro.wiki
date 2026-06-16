@@ -462,21 +462,21 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
-│                     GodModePro 生命周期与 Hook 架构总图                    │
+│                     GodModePro 生命周期与 Hook 架构总图                      │
 └───────────────────────────────────────────────────────────────────────────┘
 
  Zygote 阶段:
- ┌─────────────────────────────────────┐
- │  HookLauncher.initZygote()          │
- │  → ModuleResources.init()           │
+ ┌───────────────────────────────────────┐
+ │  HookLauncher.initZygote()            │
+ │  → ModuleResources.init()             │
  │    → 反射创建 AssetManager + Resources │
- └─────────────────────────────────────┘
+ └───────────────────────────────────────┘
 
  handleLoadPackage 分流:
- ┌─────────────────────────────────────────────────────┐
+ ┌──────────────────────────────────────────────────────┐
  │  "android" & !isFirstApplication                     │
- │  → 输出跳过日志（区分"未激活"与"初始化被跳过"）       │
- ├─────────────────────────────────────────────────────┤
+ │  → 输出跳过日志（区分"未激活"与"初始化被跳过"）             │
+ ├──────────────────────────────────────────────────────┤
  │  "android" & isFirstApplication (system_server)      │
  │  → bootstrapSystemService()                          │
  │    ├─ XServiceManager.setLogDelegate()               │
@@ -489,24 +489,24 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │        ├─ RulePersistManager                         │
  │        ├─ ObserverRegistry                           │
  │        └─ WorkflowOrchestrator                       │
- └─────────────────────────────────────────────────────┘
+ └──────────────────────────────────────────────────────┘
                     │
- ┌──────────────────────────────────────┐
- │  普通应用                            │
- │  → injectIntoTargetApp()             │
- │    ├─ hookActivityOnResume()         │
- │    ├─ hookActivityOnCreate()         │
- │    │   → ModuleResources.injectInto()│
+ ┌───────────────────────────────────────┐
+ │  普通应用                              │
+ │  → injectIntoTargetApp()              │
+ │    ├─ hookActivityOnResume()          │
+ │    ├─ hookActivityOnCreate()          │
+ │    │   → ModuleResources.injectInto() │
  │    │   → EditorOrchestrator.setDisplay│
- │    ├─ registerHooks()                │
- │    └─ registerObserver()             │
- └──────────────────────────────────────┘
+ │    ├─ registerHooks()                 │
+ │    └─ registerObserver()              │
+ └───────────────────────────────────────┘
 
  注册的 Hook:
- ┌──────────────────────────────────────────────┐
+ ┌───────────────────────────────────────────────┐
  │  1. LifecycleObserver (onPostResume/onDestroy)│
- │     ├─ XC_MethodHook (拦截生命周期)           │
- │     └─ @Subscribe (EventBus 接收规则变更)      │
+ │     ├─ XC_MethodHook (拦截生命周期)             │
+ │     └─ @Subscribe (EventBus 接收规则变更)       │
  │                                               │
  │  2. DebugLayoutHook                           │
  │     ├─ SystemProperties (Legacy/Modern)       │
@@ -517,39 +517,39 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │     → EditorOrchestrator.onTouchEvent()       │
  │                                               │
  │  4. ActivityKeyHook (dispatchKeyEvent)        │
- │     → 音量键 → 面板切换/导航                   │
- └──────────────────────────────────────────────┘
+ │     → 音量键 → 面板切换/导航                     │
+ └───────────────────────────────────────────────┘
 
  规则变更流程:
- ┌────────────────┐    ┌──────────────────┐  ┌──────────────┐
- │  system_server │    │  ServiceObserver │  │  EventBus    │
- │  推送新规则     │──→│  (IPC Binder)    │──→│  post事件    │
- │  (观察者)      │    │  Handler切换线程  │  │  RulesChanged│
- └────────────────┘    └──────────────────┘  └───────┬──────┘
-                                                     │
-                           ┌─────────────────────────┘
+ ┌────────────────┐    ┌──────────────────┐   ┌──────────────┐
+ │  system_server │    │  ServiceObserver │   │  EventBus    │
+ │  推送新规则      │──→ │  (IPC Binder)    │──→│  post事件    │
+ │  (观察者)       │    │  Handler切换线程  │   │  RulesChanged│
+ └────────────────┘    └──────────────────┘   └───────┬──────┘
+                                                      │
+                           ┌──────────────────────────┘
                            │
                            ▼
  ┌───────────────────────────────────────────────────────┐
  │  LifecycleObserver.onRulesChanged()                   │
- │  ├─ equals 去重                                       │
- │  ├─ 计算 diff (旧规则 removeAll 新规则)                │
- │  ├─ 撤销旧规则 (按 isModifyRule 分离)                  │
- │  ├─ 应用新规则 → ViewController.applyRuleBatch()      │
- │  └─ scheduleRuleReapplication (200ms 防抖)            │
+ │  ├─ equals 去重                                        │
+ │  ├─ 计算 diff (旧规则 removeAll 新规则)                  │
+ │  ├─ 撤销旧规则 (按 isModifyRule 分离)                    │
+ │  ├─ 应用新规则 → ViewController.applyRuleBatch()        │
+ │  └─ scheduleRuleReapplication (200ms 防抖)             │
  └───────────────────────────────────────────────────────┘
                            │
                            ▼
  ┌───────────────────────────────────────────────────────┐
  │  ViewController.applyRuleBatch()                      │
- │  → RuleMapper.toEngine (RuleFields→RuleMatchSpec)    │
- │    → getMatchSpec() → CompositeMatcher.matchView()   │
- │    → getActionSpec() → RuleApplier.apply()           │
- │      ├─ RemoveApplier: α=0, clickable=false, GONE    │
- │      │   + SparseArray 缓存原始属性                   │
+ │  → RuleMapper.toEngine (RuleFields→RuleMatchSpec)     │
+ │    → getMatchSpec() → CompositeMatcher.matchView()    │
+ │    → getActionSpec() → RuleApplier.apply()            │
+ │      ├─ RemoveApplier: α=0, clickable=false, GONE     │
+ │      │   + SparseArray 缓存原始属性                     │
  │      └─ ModifyApplier: dims/alpha/offset/text/image   │
- │          + WeakHashMap 防重复                         │
- └─────────────────────────────────────────────────────┘
+ │          + WeakHashMap 防重复                          │
+ └───────────────────────────────────────────────────────┘
 
  Property 响应式链:
  ┌──────────────┐
