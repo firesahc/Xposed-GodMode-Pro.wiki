@@ -247,8 +247,8 @@ private static final int TRANSACTION_getService =
 |---------|------|---------|
 | bits 24-31 | `_` | 0x5F |
 | bits 16-23 | `X` | 0x58 |
-| bits 8-15  | `S` | 0x4D |
-| bits 0-7   | `M` | 0x53 |
+| bits 8-15  | `S` | 0x53 |
+| bits 0-7   | `M` | 0x4D |
 | **合并值** | | **0x5F584D53** |
 
 选用 `_XSM`（下划线 + XServiceManager 首字母缩写）作为魔法码，其值落在 `0x5F000000`-`0x5FFFFFFF` 区间。Android Binder 驱动为 `FIRST_CALL_TRANSACTION`（`0x00000001`）到 `LAST_CALL_TRANSACTION`（`0x00FFFFFF`）范围内的普通事务码预留了低 24 位。魔法码使用第 24-31 位确保绝不会与 Android 系统或应用的 Binder 事务码冲突。

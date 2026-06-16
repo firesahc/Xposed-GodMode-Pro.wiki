@@ -163,7 +163,7 @@ Xposed-GodModePro/
 | `Gson` | JSON 序列化/反序列化 |
 | `Glide` | 图片加载和缓存 |
 | `RikkaX Insets` | 窗口边距适配（刘海屏/导航栏） |
-| `Xposed Framework API` | Xposed 钩子框架（API 82+） |
+| `Xposed Framework API` | Xposed 钩子框架（API 89，`xposed-api-89.jar`） |
 
 ### 资源包 ID
 
