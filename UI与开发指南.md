@@ -43,9 +43,42 @@ SettingsActivity
   │
   └── RuleRecordDetailsFragment
         ├── Preference 风格详情
-        ├── 图片预览（有预览图时置顶显示）
-        └── 规则属性编辑
+        ├── 图片预览（有预览图时置顶显示，通过 ImageViewPreference 实现）
+        └── 规则属性编辑（别名、可见方式）
 ```
+
+#### ImageViewPreference 预览图组件
+
+`ImageViewPreference` 是一个自定义 Preference 组件，用于在规则详情页顶部展示控件截图。
+
+**布局（`preference_widget_image.xml`）：**
+
+- `ConstraintLayout` + `ImageView`，宽撑满父容器，高自适应
+- `adjustViewBounds="true"` 确保图片保持原始宽高比
+
+**渲染流程：**
+
+```
+onCreatePreferences() [主线程]
+  ├─ reserveImagePlaceholder()
+  │   ├─ openImageFileDescriptor()  ← Binder IPC，读文件
+  │   ├─ inJustDecodeBounds         ← 仅解析图片头，不解码全图
+  │   └─ reserveHeight(height)      ← 设占位高度，抢在 View 绑定前
+  │
+  ├─ loadRuleImage() [后台线程]
+  │   └─ decodeFileDescriptor()     ← 解码完整 Bitmap
+  │   └─ displayBitmap(bitmap, height)  ← 原子操作：设置图片 + 固定高度
+  │
+  └─ onCreatePreferences 结束
+
+首次 onBindViewHolder:
+  → mPlaceholderHeight 已就位 → ImageView 从首次渲染就有正确高度
+  → 下方文字字段从一开始就排在对的位置，零跳变
+```
+
+**关键设计：** 同步解码图片尺寸（仅文件头，< 10ms）-> 预留精确占位高度 -> 异步加载完整 Bitmap -> 一次性 `notifyChanged` 设置到位。三步配合根除"图片加载完成 → 布局跳变"的问题。
+
+**无预览图时：** `RuleRecordDetailsFragment.onCreatePreferences()` 中检查 `imagePath` 为空时直接 `setVisible(false)`，不占用任何空间。
 
 ### 快捷控制
 
