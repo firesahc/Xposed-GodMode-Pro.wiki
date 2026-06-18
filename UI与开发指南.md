@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.2.1, versionCode=45)
+  ├── AboutFragment — 版本信息 (v6.3.0, versionCode=46)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -43,8 +43,8 @@ SettingsActivity
   │
   └── RuleRecordDetailsFragment
         ├── Preference 风格详情
-        ├── 规则属性编辑
-        └── 图片预览（ViewPager2）
+        ├── 图片预览（有预览图时置顶显示）
+        └── 规则属性编辑
 ```
 
 ### 快捷控制
@@ -68,7 +68,7 @@ SettingsActivity
 |----------|------|------|
 | **多语言** | `values/` (中文默认), `values-en/` | 中文和英文 |
 | **主题** | `values/` (亮色), `values-night/` (暗色) | Material Design 3 主题 |
-| **Android 版本适配** | `values-v23`, `values-night-v23` | Android 6.0+ 样式适配 |
+| **Android 版本适配** | `values/`, `values-night/` | 当前最低版本为 Android 10，旧版 v23 资源已合并到基础资源 |
 
 ---
 
@@ -90,7 +90,7 @@ SettingsActivity
 |------|------|
 | **UID 校验** | `PermissionEnforcer` 校验 IPC 调用方身份，`Binder.getCallingUid()` 不可伪造 |
 | **进程隔离** | 非 system_server 进程无法注册系统服务 |
-| **路径限制** | `getCanonicalPath()` 验证图片文件必须位于 `/data/misc/godmode/` 下 |
+| **路径限制** | `getCanonicalPath()` 精确验证图片文件必须等于 `/data/misc/godmode/` 或位于其子路径下，防止前缀路径绕过 |
 | **文件大小限制** | 图片文件不超过 5MB |
 | **应用阻断** | `BlockListChecker` 自动跳过系统界面、桌面、输入法等关键应用 |
 | **资源包 ID 冲突** | 拒绝目标应用使用 `0x7f` 冲突包 ID（GodModePro 使用 `0x95`） |
@@ -117,13 +117,13 @@ SettingsActivity
 | **Gradle** | 8.4+ |
 | **JDK** | 17+ |
 | **Android SDK** | API 35 (compileSdk / targetSdkVersion) |
-| **minSdkVersion** | API 24 (Android 7.0) |
+| **minSdkVersion** | API 29 (Android 10) |
 
 ### 当前版本
 
 ```
-versionCode: 45
-versionName: 6.2.1
+versionCode: 46
+versionName: 6.3.0
 ```
 
 ### 模块构建
@@ -153,7 +153,7 @@ Xposed-GodModePro/
 
 | 依赖 | 用途 |
 |------|------|
-| `AndroidX AppCompat` | UI 兼容（API 24+） |
+| `AndroidX AppCompat` | UI 兼容（当前最低 API 29） |
 | `AndroidX Preference` | 设置界面框架 |
 | `AndroidX Navigation` | 页面导航（Fragment 切换） |
 | `AndroidX ConstraintLayout` | 布局 |

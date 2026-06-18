@@ -13,6 +13,8 @@
 | `Activity` | `dispatchKeyEvent(KeyEvent)` | 音量键控制编辑面板 |
 | `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（选择、拖拽移除/修改） |
 | `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
+| `RecyclerView.Adapter` | `bindViewHolder(ViewHolder, int)` | item 绑定完成后快速应用可重复规则，减少动态列表闪烁 |
+| `IClipboard.Stub` | `onTransact(int, Parcel, Parcel, int)` | system_server 中处理 XServiceManager 私有事务码 |
 
 ## 注入流程
 
@@ -28,7 +30,7 @@ handleLoadPackage(lpparam)
   │    └─ bootstrapSystemService()
   │        ├─ XServiceManager.setLogDelegate()
   │        ├─ XServiceManager.initForSystemServer()
-  │        │   └─ cacheLateWrappedClipboard()
+  │        │   └─ installClipboardTransactionHook()
   │        ├─ XServiceManager.registerService("godmode", RuleServiceServer)
   │        └─ XServiceManager.flushRegisteredServices()
   │

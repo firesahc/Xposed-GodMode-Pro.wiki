@@ -21,7 +21,7 @@
 | [Hook清单](Hook清单) | Xposed 钩子注入点总览、注入流程 |
 | [Xposed注入详解](Xposed注入详解) | 注入层完整分析：initZygote、handleLoadPackage 分流、四大 Hook、Property 响应式链、ViewController 管线 |
 | [IPC与持久化](IPC与持久化) | AIDL 接口设计、RuleServiceServer、WorkflowOrchestrator、RuleCacheManager、持久化方案 |
-| [XServiceManager详解](XServiceManager详解) | 系统服务注入框架：clipboard 劫持、BinderDelegateService 双路路由、魔法事务码 |
+| [XServiceManager详解](XServiceManager详解) | 系统服务注入框架：system_server 常驻服务、clipboard 私有事务桥、魔法事务码 |
 
 ### 引擎与工具
 

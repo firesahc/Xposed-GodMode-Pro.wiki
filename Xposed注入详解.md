@@ -53,9 +53,7 @@ handleLoadPackage(lpparam)
   │   └─ bootstrapSystemService()
   │       ├─ XServiceManager.setLogDelegate()    — 桥接日志
   │       ├─ XServiceManager.initForSystemServer()
-  │       │   ├─ 劫持 IServiceManager
-  │       │   ├─ 注入 BinderDelegateService
-  │       │   └─ cacheLateWrappedClipboard()     — 主动缓存 clipboard
+  │       │   └─ Hook IClipboard.Stub.onTransact()  — 处理 XServiceManager 私有事务码
   │       ├─ XServiceManager.registerService("godmode", RuleServiceServer::new)
   │       │   └─ 注册延迟服务到 SERVICE_FETCHERS
   │       └─ XServiceManager.flushRegisteredServices()  — 主动触发延迟服务创建
@@ -74,7 +72,7 @@ handleLoadPackage(lpparam)
 当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。首先检查 `isFirstApplication` 标志：如果为 `false`（LSPosed 可能跳过初始化），输出明确警告日志区分"未激活"与"初始化被跳过"两种场景。仅当 `isFirstApplication == true` 时才执行注入：
 
 1. **设置日志委托**：`XServiceManager.setLogDelegate()` 将 XServiceManager 的日志桥接到 `Logger` 系统，同时写入 logcat 和 `godmodepro.log`
-2. **劫持 IServiceManager**：`XServiceManager.initForSystemServer()` 通过动态代理替换系统 `IServiceManager`，安装 proxy 拦截 `addService("clipboard")` 和 `checkService("clipboard")`，并主动调用 `cacheLateWrappedClipboard()` 缓存可能已注册的 clipboard 服务
+2. **安装 clipboard 私有事务桥**：`XServiceManager.initForSystemServer()` 在 `system_server` 中 Hook `IClipboard.Stub.onTransact()`，仅处理 XServiceManager 私有事务码，普通剪贴板事务继续交给系统原始实现
 3. **注册延迟服务**：`XServiceManager.registerService("godmode", RuleServiceServer::new)` 向 XServiceManager 注册 GodMode 服务工厂，存入 `SERVICE_FETCHERS` 延迟注册表
 4. **主动触发创建**：`XServiceManager.flushRegisteredServices()` 立即获取系统 `Context` 并调用 `initializeRegisteredServices()` 创建所有延迟服务。解决旧方案中 clipboard 已注册导致延迟服务永不创建的竞态问题
 5. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
@@ -82,6 +80,8 @@ handleLoadPackage(lpparam)
 ### 普通应用 → injectIntoTargetApp()
 
 对于非系统应用，执行完整的四步注入流程。
+
+注入前会先检查进程名，只有 `processName == packageName` 的主进程才安装编辑 Hook；非主进程会记录跳过日志并返回。这样可以降低浏览器、WebView 和多进程应用中的全局副作用。阻断列表命中时同样会在安装 Hook 前跳过。
 
 ## injectIntoTargetApp 四步注入
 
@@ -179,7 +179,7 @@ void applyRuleIfMatchCondition() {
 
 `OnLayoutChangeListener` 内部类中用 `WeakReference<Activity>` 持有 Activity 引用，配合 `Preconditions.checkNotNull(activityReference.get())` 做安全访问，防止在 listener 回调时 Activity 已被销毁。
 
-#### 200ms 防抖调度（scheduleRuleReapplication）
+#### 主线程合并排程（scheduleRuleReapplication）
 
 ```java
 private void scheduleRuleReapplication(final Activity activity) {
@@ -192,21 +192,21 @@ private void scheduleRuleReapplication(final Activity activity) {
             if (listener != null) listener.applyRuleIfMatchCondition();
         };
         mPendingReapply.put(activity, r);
-        mDebounceHandler.postDelayed(r, 200);
+        mDebounceHandler.post(r);
     }
 }
 ```
 
-防抖机制使用 `WeakHashMap<Activity, Runnable>` 作为排程队列，每个 Activity 独立排程：
+合并排程机制使用 `WeakHashMap<Activity, Runnable>` 作为队列，每个 Activity 独立排程：
 
 - 旧任务删除：如果该 Activity 已有待执行任务，先 `removeCallbacks` 撤销
-- 新任务加入：创建新 Runnable，设置 200ms 延迟执行
+- 新任务加入：创建新 Runnable，投递到主线程消息队列尾部执行
 - 触发路径：
   - `onPostResume` 首次注册时调用一次
   - `onRulesChanged` 规则变更时对所有存活 Activity 调度重应用
   - `installRecyclerViewHooks` 中 RecyclerView 的 `notifyDataSetChanged` 被 Hook，触发对所有 Activity 的调度
 
-200ms 的延迟确保在频繁的布局变化（如 RecyclerView 滚动、Fragment 切换）结束后，只在 UI 稳定状态才应用规则，避免重复计算。
+这种方式移除了固定 200ms 等待窗口，但仍能在同一主线程队列内合并重复请求，尽快重新应用规则，减少动态元素先显示再被隐藏或修改的闪烁时间。
 
 #### 规则差异计算（onRulesChanged）
 
@@ -226,7 +226,7 @@ onRulesChanged(RulesChangedEvent event):
      mActRules.clear()
      mActRules.putAll(newActRules)      // 更新缓存
      对所有匹配 Activity 调用 applyRuleBatch
-  6. 对所有存活 Activity 调用 scheduleRuleReapplication（200ms 防抖）
+  6. 对所有存活 Activity 调用 scheduleRuleReapplication（主线程合并排程）
 ```
 
 撤销阶段分离移除规则和修改规则的原因：`revokeRuleBatch` 内部调用 `RemoveApplier.revoke()` 或 `ModifyApplier.revoke()`，两者的恢复逻辑不同。
@@ -249,6 +249,14 @@ private void installRecyclerViewHooks(Activity activity) {
                 }
             }
         });
+        XposedHelpers.findAndHookMethod(adapterClass, "bindViewHolder",
+                viewHolderClass, int.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        View itemView = (View) XposedHelpers.getObjectField(param.args[0], "itemView");
+                        applyRepeatableRulesToBoundItem(itemView);
+                    }
+                });
         mRecyclerViewHooksInstalled = true;
     } catch (Throwable t) {
         // RecyclerView not in classpath — 静默跳过
@@ -261,6 +269,7 @@ private void installRecyclerViewHooks(Activity activity) {
 - **惰性安装**：在第一个 Activity 的 `onPostResume` 时才会尝试安装，而非在 `handleLoadPackage` 时
 - **全局一次性**：`mRecyclerViewHooksInstalled` 标志位确保全局只安装一次 Hook
 - **动态内容保护**：当 `notifyDataSetChanged` 被调用时，对所有存活的 Activity 重新调度规则
+- **绑定快速路径**：当 `bindViewHolder` 完成后，直接对当前 itemRoot 应用 repeatable 规则，减少等待全局布局回调和整树重扫的闪烁窗口
 - **静默降级**：如果目标应用未使用 RecyclerView，`findClass` 抛出异常被捕获，不阻止其他功能
 
 ### 2. DebugLayoutHook — 调试布局模式
@@ -481,7 +490,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │  → bootstrapSystemService()                          │
  │    ├─ XServiceManager.setLogDelegate()               │
  │    ├─ XServiceManager.initForSystemServer()          │
- │    │  └─ cacheLateWrappedClipboard()                 │
+ │    │  └─ installClipboardTransactionHook()           │
  │    ├─ XServiceManager.registerService("godmode", ...)│
  │    └─ XServiceManager.flushRegisteredServices()      │
  │      → RuleServiceServer                             │
@@ -536,7 +545,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │  ├─ 计算 diff (旧规则 removeAll 新规则)                  │
  │  ├─ 撤销旧规则 (按 isModifyRule 分离)                    │
  │  ├─ 应用新规则 → ViewController.applyRuleBatch()        │
- │  └─ scheduleRuleReapplication (200ms 防抖)             │
+ │  └─ scheduleRuleReapplication (主线程合并排程)          │
  └───────────────────────────────────────────────────────┘
                            │
                            ▼
@@ -592,6 +601,6 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 | Activity 引用持有 | `WeakHashMap<Activity, Listener>` + `WeakReference<Activity>` 双重弱引用 | Activity 销毁时自动回收，避免内存泄漏 |
 | 属性响应 | `AtomicReference` 引用比较 + 同步 Listener 快照 | 线程安全 set，避免 ConcurrentModificationException |
 | 规则差异计算 | `removeAll` + 分离撤销（revRemove/revModify） | 增量更新，只撤销实际变化的部分 |
-| 布局防抖 | 200ms `postDelayed` + Activity 级排程 | 应对 RecyclerView 动态内容，避免频繁重应用 |
+| 布局重应用排程 | 主线程 `post` + Activity 级合并 | 应对 RecyclerView 动态内容，合并重复请求并尽快重应用 |
 | RecyclerView Hook | 全局单次惰性安装 | 运行时确认类存在，避免类加载失败 |
 | 模块资源注入 | `AssetManager.addAssetPath()` 反射 | 使目标应用能加载 GodModePro 的 UI 资源 |
