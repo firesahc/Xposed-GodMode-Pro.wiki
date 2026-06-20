@@ -57,7 +57,6 @@ XServiceManager 是 GodModePro 在 `system_server` 中暴露常驻 Binder 服务
 | `XServiceManager.LogDelegate` | 将 XServiceManager 日志桥接到宿主日志系统 |
 | `ServiceFetcher<T>` | 延迟创建服务的工厂接口 |
 | `XServiceManagerService` | 兼容旧路由模型的 Binder 处理器，当前私有事务由公共处理函数直接完成 |
-| `BinderDelegateService` | 旧 clipboard 包装方案的兼容类，当前主路径不再替换全局 clipboard Binder |
 
 ## 私有事务码
 
@@ -234,7 +233,7 @@ private static boolean handleGetServiceTransaction(
 | 竞态处理 | 关注 clipboard 注册早晚和 SELinux addService 拒绝 | 关注 Hook 是否安装在 system_server |
 | 浏览器影响面 | 较大，可能影响未加入模块作用域的浏览器 | 较小，只处理私有事务码 |
 
-源码中仍保留 `BinderDelegateService`、`createClipboardServiceDelegate()`、`cacheLateWrappedClipboard()` 等旧路径兼容结构，但当前 `initForSystemServer()` 的实际主流程是安装 clipboard 私有事务 Hook。
+旧路径兼容结构（`BinderDelegateService`、`createClipboardServiceDelegate()`、`cacheLateWrappedClipboard()`）已随 v6.3.0+ 清理移除，当前 `initForSystemServer()` 仅依赖 clipboard 私有事务 Hook。
 
 ## 错误处理与边界
 
