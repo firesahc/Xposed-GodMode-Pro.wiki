@@ -159,21 +159,41 @@ private static void removeLayoutListener(Activity activity,
 
 `removeLayoutListener` 的 `isAlive()` 检查防止了 `onDestroy` 时视图树已销毁但仍尝试移除监听器的潜在崩溃。
 
-#### mApplying 防递归标志
+#### 双层守卫机制（mApplying + mSelfTriggeredLayout）
+
+`OnLayoutChangeListener` 内部使用两个 `volatile boolean` 标志防止反馈循环：
 
 ```java
-private volatile boolean mApplying;
+private volatile boolean mApplying;              // 同步守卫：同一调用链内防止重入
+volatile boolean mSelfTriggeredLayout;          // 异步守卫：跳过规则应用自身触发的 onGlobalLayout
 
 void applyRuleIfMatchCondition() {
-    if (mApplying) return;   // 防止布局变更→规则应用→触发布局→递归
+    if (mApplying) return;
     mApplying = true;
-    ViewController.applyRuleBatch(decorView, activityRules, () -> {
-        mApplying = false;   // 匹配+应用全链路完成后才释放
-    });
+    mSelfTriggeredLayout = true;   // 标记：本次 applyRuleBatch 会触发 requestLayout
+    try {
+        ViewController.getDefault().applyRuleBatch(activity, rules,
+                () -> mApplying = false);
+    } catch (Exception e) {
+        mApplying = false;
+        mSelfTriggeredLayout = false;
+    }
 }
 ```
 
-`mApplying` 通过 `onComplete` 回调释放，保证匹配→应用的完整链路完成后才置 `false`，防止布局重入。
+**反馈循环问题**：`applyRuleBatch` 内部修改 View 属性（`setVisibility(GONE)`、`setAlpha(0)`）会触发 `requestLayout()`，下一次 layout pass 的 `onGlobalLayout` 回调又会进入 `applyRuleIfMatchCondition`，形成跨帧反馈循环。
+
+**双层守卫设计**：
+
+| 守卫 | 作用域 | 拦截对象 | 复位时机 |
+|------|--------|---------|---------|
+| `mApplying`（同步） | 同一调用链 | 递归/重入的 `applyRuleIfMatchCondition` | `onComplete` 回调立即复位 |
+| `mSelfTriggeredLayout`（异步） | 跨帧 | `requestLayout` 延迟触发的下一轮 `onGlobalLayout` | 被拦截的那次 `onGlobalLayout` 回调中复位 |
+
+**触发路径**：
+- `applyRepeatableRulesToBoundItem`（`bindViewHolder` 快速路径）中的 `ViewController.applyRule()` — 会触发 `requestLayout`
+- `applyRuleIfMatchCondition` 中的 `applyRuleBatch` — 批量修改视图触发 `requestLayout`
+- 两条路径都会先设置 `mSelfTriggeredLayout = true`，下一次 `onGlobalLayout` 检测到标志后跳过，精确阻断反馈循环
 
 #### WeakReference<Activity>
 
@@ -204,7 +224,7 @@ private void scheduleRuleReapplication(final Activity activity) {
 - 触发路径：
   - `onPostResume` 首次注册时调用一次
   - `onRulesChanged` 规则变更时对所有存活 Activity 调度重应用
-  - `installRecyclerViewHooks` 中 RecyclerView 的 `notifyDataSetChanged` 被 Hook，触发对所有 Activity 的调度
+  - `installRecyclerViewHooks` 中 RecyclerView 的 `notifyDataSetChanged` 被 Hook，仅对有匹配规则的 Activity 调度重应用
 
 这种方式移除了固定 200ms 等待窗口，但仍能在同一主线程队列内合并重复请求，尽快重新应用规则，减少动态元素先显示再被隐藏或修改的闪烁时间。
 
@@ -226,7 +246,7 @@ onRulesChanged(RulesChangedEvent event):
      mActRules.clear()
      mActRules.putAll(newActRules)      // 更新缓存
      对所有匹配 Activity 调用 applyRuleBatch
-  6. 对所有存活 Activity 调用 scheduleRuleReapplication（主线程合并排程）
+   6. 仅对有匹配规则的 Activity 调用 scheduleRuleReapplication（主线程合并排程）
 ```
 
 撤销阶段分离移除规则和修改规则的原因：`revokeRuleBatch` 内部调用 `RemoveApplier.revoke()` 或 `ModifyApplier.revoke()`，两者的恢复逻辑不同。
@@ -243,9 +263,12 @@ private void installRecyclerViewHooks(Activity activity) {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (mActRules.isEmpty()) return;
-                for (Activity act : mActivities.keySet()) {
-                    if (act != null && !act.isFinishing())
-                        scheduleRuleReapplication(act);
+                for (Map.Entry<String, List<RuleRecord>> entry : mActRules.entrySet()) {
+                    for (Activity act : mActivities.keySet()) {
+                        if (act != null && !act.isFinishing()
+                                && TextUtils.equals(act.getComponentName().getClassName(), entry.getKey()))
+                            scheduleRuleReapplication(act);
+                    }
                 }
             }
         });
@@ -268,8 +291,8 @@ private void installRecyclerViewHooks(Activity activity) {
 
 - **惰性安装**：在第一个 Activity 的 `onPostResume` 时才会尝试安装，而非在 `handleLoadPackage` 时
 - **全局一次性**：`mRecyclerViewHooksInstalled` 标志位确保全局只安装一次 Hook
-- **动态内容保护**：当 `notifyDataSetChanged` 被调用时，对所有存活的 Activity 重新调度规则
-- **绑定快速路径**：当 `bindViewHolder` 完成后，直接对当前 itemRoot 应用 repeatable 规则，减少等待全局布局回调和整树重扫的闪烁窗口
+- **动态内容保护**：当 `notifyDataSetChanged` 被调用时，仅对有匹配规则的 Activity 重新调度规则
+- **绑定快速路径**：当 `bindViewHolder` 完成后，直接对当前 itemRoot 应用 repeatable 规则，减少等待全局布局回调和整树重扫的闪烁窗口。应用规则后设置 `mSelfTriggeredLayout` 标志，防止本次修改触发的 `onGlobalLayout` 回调引发不必要的全树扫描。
 - **静默降级**：如果目标应用未使用 RecyclerView，`findClass` 抛出异常被捕获，不阻止其他功能
 
 ### 2. DebugLayoutHook — 调试布局模式
