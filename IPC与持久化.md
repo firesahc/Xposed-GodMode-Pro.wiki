@@ -143,7 +143,9 @@ public RuleServiceServer(Context context) {
     mCacheManager = new RuleCacheManager(mGson, ...);
     mOrchestrator = new WorkflowOrchestrator(mGson, ..., mCacheManager,
         items -> mToolbarHiddenItems = items);
-    Logger.enableFileLog(...);  // system_server 启用文件日志
+    Logger.setWriter((level, tag, msg, timestamp) -> {
+        GodModeLog.write(level, "system_server", tag, msg, timestamp);
+    });  // system_server 启用日志写入统一文件 godmodepro.log
     mStarted = true;
     mLogger.i("GMMService started, loading rules from /data/misc/godmode");
 }
@@ -575,8 +577,10 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 ```
 /data/misc/godmode/
 ├── toolbar_prefs.json                     # 工具栏偏好（JSON）
-├── godmodepro-system_server.log           # SystemServer 进程日志
-├── godmodepro-system_server.log.1         # 日志轮转（2MB × 3 份）
+├── godmodepro.log                          # 统一日志文件（所有进程，含 system_server）
+├── godmodepro.log.1                        # 日志轮转（2MB × 3 份）
+├── godmodepro.log.2
+├── godmodepro.log.3
 ├── com.example.app/                       # 目标应用包名目录
 │   ├── com.example.app.rule              # JSON 规则文件
 │   ├── 1712345678.webp                   # 屏蔽快照截图 (WebP 80%)
