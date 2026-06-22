@@ -13,6 +13,7 @@
 | `Activity` | `dispatchKeyEvent(KeyEvent)` | 音量键控制编辑面板 |
 | `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（选择、拖拽移除/修改） |
 | `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
+| `RecyclerView.Adapter` | `onViewRecycled(ViewHolder)` | View 回收时撤销所有已应用规则，防止缓存误命中（根因修复：消除信息流规则逐步吞噬元素） |
 | `RecyclerView.Adapter` | `bindViewHolder(ViewHolder, int)` | item 绑定完成后快速应用可重复规则，减少动态列表闪烁 |
 | `IClipboard.Stub` | `onTransact(int, Parcel, Parcel, int)` | system_server 中处理 XServiceManager 私有事务码 |
 
