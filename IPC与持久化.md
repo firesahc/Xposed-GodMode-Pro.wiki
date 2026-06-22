@@ -541,6 +541,7 @@ boolean checkPermission(String permPackage) {
 |------|------|------|----------|
 | 单包名 | `enforcePermission(String message)` | 管理员操作 | 仅允许 GodModePro 自身包名 (`com.viewblocker.jrsen`) |
 | 多包名 | `enforcePermission(String[] permPackages, String message)` | 应用规则操作 | 允许目标 App 或 GodModePro 自身 |
+| 无校验 | 无 `enforcePermission` 调用 | 工具栏偏好 | 允许任意进程读写，工具栏偏好不含敏感数据 |
 
 ---
 
