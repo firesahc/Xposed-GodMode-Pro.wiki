@@ -32,7 +32,8 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │  │  │(UID→包名校验)     │  │  (HandlerThread "work-thread")         │  │  │
 │  │  └──────────────────┘  │  ┌─────────────────┐ ┌──────────────┐  │  │  │
 │  │                        │  │RuleCacheManager │ │RulePersist   │  │  │  │
-│  │                        │  │(synchronized)   │ │Manager       │  │  │  │
+│  │                        │  │(ReentrantRead   │ │Manager       │  │  │  │
+│  │                        │  │ WriteLock)      │ │(原子写入)     │  │  │  │
 │  │                        │  │                 │ │(原子写入)     │  │  │  │
 │  │                        │  ├─────────────────┤ ├──────────────┤  │  │  │
 │  │                        │  │ObserverRegistry │ │              │  │  │  │
