@@ -52,8 +52,9 @@ handleLoadPackage(lpparam)
   ├─ 包名 == "android" & isFirstApplication (system_server)
   │   └─ bootstrapSystemService()
   │       ├─ XServiceManager.setLogDelegate()    — 桥接日志
-  │       ├─ XServiceManager.initForSystemServer()
-  │       │   └─ Hook IClipboard.Stub.onTransact()  — 处理 XServiceManager 私有事务码
+  │       ├─ XServiceManager.initForSystemServer()  ← 返回 boolean
+  │       │   ├─ 成功 → 继续
+  │       │   └─ 失败 → Logger.e 输出 XServiceManager.getLastError()
   │       ├─ XServiceManager.registerService("godmode", RuleServiceServer::new)
   │       │   └─ 注册延迟服务到 SERVICE_FETCHERS
   │       └─ XServiceManager.flushRegisteredServices()  — 主动触发延迟服务创建
@@ -72,7 +73,7 @@ handleLoadPackage(lpparam)
 当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。首先检查 `isFirstApplication` 标志：如果为 `false`（LSPosed 可能跳过初始化），输出明确警告日志区分"未激活"与"初始化被跳过"两种场景。仅当 `isFirstApplication == true` 时才执行注入：
 
 1. **设置日志委托**：`XServiceManager.setLogDelegate()` 将 XServiceManager 的日志桥接到 `Logger` 系统，同时写入 logcat 和 `godmodepro.log`
-2. **安装 clipboard 私有事务桥**：`XServiceManager.initForSystemServer()` 在 `system_server` 中 Hook `IClipboard.Stub.onTransact()`，仅处理 XServiceManager 私有事务码，普通剪贴板事务继续交给系统原始实现
+2. **安装 clipboard 私有事务桥**：`XServiceManager.initForSystemServer()` 在 `system_server` 中 Hook `IClipboard.Stub.onTransact()`，仅处理 XServiceManager 私有事务码（`TRANSACTION_ping` / `TRANSACTION_getService` / `TRANSACTION_getStatus`），普通剪贴板事务继续交给系统原始实现。**自 `e8e72a6` 起返回 `boolean`**，若桥接安装失败（如 `system_server` 中找不到目标类或 Hook 失败），通过 `Logger.e` 输出 `XServiceManager.getLastError()` 到日志，便于排查模块未生效原因
 3. **注册延迟服务**：`XServiceManager.registerService("godmode", RuleServiceServer::new)` 向 XServiceManager 注册 GodMode 服务工厂，存入 `SERVICE_FETCHERS` 延迟注册表
 4. **主动触发创建**：`XServiceManager.flushRegisteredServices()` 立即获取系统 `Context` 并调用 `initializeRegisteredServices()` 创建所有延迟服务。解决旧方案中 clipboard 已注册导致延迟服务永不创建的竞态问题
 5. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
@@ -130,7 +131,7 @@ private final WeakHashMap<Activity, OnLayoutChangeListener> mActivities = new We
 #### OnGlobalLayoutListener 注册与注销
 
 - **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），调用 `getDecorView(activity)` 安全获取 DecorView（含 null 防护和异常捕获），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
-- **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeLayoutListener(activity, listener)` 注销监听（内部检查 `ViewTreeObserver.isAlive()` 防止在已销毁视图树上操作），同时清理防抖排程。
+- **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeLayoutListener(activity, listener)` 注销监听（内部检查 `ViewTreeObserver.isAlive()` 防止在已销毁视图树上操作），清理防抖排程。**自 `96ca5028` 起**，额外清除 `ViewController` 中 `CompositeMatcher` 的 RecyclerView 收集缓存（`invalidateRecyclerCache()`），释放对已销毁 DecorView 的弱引用。
 
 #### 辅助方法（v2.0 新增）
 
@@ -180,6 +181,8 @@ void applyRuleIfMatchCondition() {
     }
 }
 ```
+
+**自 `3cfeea17` 起**，`applyRuleIfMatchCondition` 在进入匹配阶段前调用 `CompositeMatcher.invalidateRecyclerCache()` 清除过时的 RecyclerView 收集缓存。这确保 Fragment 切换后新增的 RecyclerView（或被过时缓存遗漏的节点）能在本轮匹配中被重新扫描到。
 
 **反馈循环问题**：`applyRuleBatch` 内部修改 View 属性（`setVisibility(GONE)`、`setAlpha(0)`）会触发 `requestLayout()`，下一次 layout pass 的 `onGlobalLayout` 回调又会进入 `applyRuleIfMatchCondition`，形成跨帧反馈循环。
 

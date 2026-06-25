@@ -351,6 +351,41 @@ boolean isValidImagePath(String filePath) {
 
 防止恶意客户端通过 `openImageFileDescriptor()` 读取系统其他目录的文件。
 
+### getAppRuleFilePath 空文件防护（自 `dce8251d`）
+
+`getAppRuleFilePath()` 旧实现中，当规则文件不存在时会调用 `file.createNewFile()` 创建一个空文件。这在规则加载阶段会导致严重问题：`loadRuleData()` 扫描到空 `.rule` 文件时会尝试 Gson 反序列化空内容，空 JSON 被解析为空的规则列表，随后触发 `deleteRules()` 调用 `deleteRuleFile()`，删除该空文件。但更严重的是，如果有其他原因导致规则文件在加载时被当作"空规则"处理，会引发 `deleteRules()` 清空该包的全部磁盘数据。
+
+**修复（`dce8251d`）：**
+
+```java
+// 修复前
+String getAppRuleFilePath(String packageName) throws IOException {
+    File file = new File(getAppDataDir(packageName),
+            packageName + RULE_FILE_SUFFIX);
+    if (file.exists() || file.createNewFile()) {  // ← 隐患：创建空文件
+        FileUtils.setPermissions(file, S_IRWXU | S_IRWXG | S_IRWXO, -1, -1);
+        return file.getAbsolutePath();
+    }
+    throw new FileNotFoundException();
+}
+
+// 修复后
+String getAppRuleFilePath(String packageName) throws IOException {
+    File file = new File(getAppDataDir(packageName),
+            packageName + RULE_FILE_SUFFIX);
+    if (file.exists()) {  // ← 仅检查，不创建
+        return file.getAbsolutePath();
+    }
+    throw new FileNotFoundException("规则文件不存在: " + file.getAbsolutePath());
+}
+```
+
+| 旧方案 | 新方案 |
+|--------|--------|
+| 文件不存在时 `createNewFile()` 创建空文件 | 文件不存在时直接抛 `FileNotFoundException` |
+| 空文件触发 `deleteRules()` 清空数据 | 文件不存在跳过加载 |
+| 无具体异常信息 | `FileNotFoundException` 附带文件完整路径 |
+
 ---
 
 ## ObserverRegistry 观察者管理
@@ -431,7 +466,7 @@ cleanDeadObservers()  [每 60 秒执行]
 
 Client 端的服务代理，采用 DCL 懒加载 + `ensureService()` 按需重连机制。
 
-### 新架构：懒加载 + 自动重连
+### 新架构：懒加载 + 自动重连 + 短退避重试（自 `e8e72a6`）
 
 ```
 getDefault()  [DCL 双检锁单例]
@@ -441,9 +476,13 @@ getDefault()  [DCL 双检锁单例]
             ├─ 快速路径: mBinder != null && isBinderAlive() → 直接返回
             │
             └─ 慢速路径: 同步块内重新获取:
-                 ├─ XServiceManager.getService("godmode")
-                 ├─ null → 返回 FALLBACK（IGodModeManager.Default 静态常量）
+                 ├─ connectWithRetry()  ← 短退避重试（最多 3 次）
+                 │   ├─ XServiceManager.pingBridge()  ← 探测桥接存活
+                 │   ├─ XServiceManager.getService("godmode")
+                 │   └─ 失败 → sleep 80ms/160ms → 重试
+                 ├─ null → 返回 FALLBACK + 记录 mLastError
                  ├─ service.linkToDeath(callback)  ← 死亡通知自动清状态
+                 │   └─ 死亡时: mLastError = "godmode 服务 Binder 已死亡，等待下次重连"
                  └─ mBinder = service, mGMM = Stub.asInterface(service)
 ```
 
@@ -453,6 +492,8 @@ getDefault()  [DCL 双检锁单例]
 |--------|--------|
 | 构造函数内一次性获取 Service | `ensureService()` 每次调用前检查 Binder 存活状态 |
 | 服务死亡后永久不可用 | `linkToDeath` 监听死亡，自动标记 `mBinder=null`，下次调用自动重连 |
+| 直接调用 `getService` 无重试 | `connectWithRetry()` 短退避重试（80ms/160ms），先 ping 探测桥接 |
+| 失败时无用户可读信息 | `getLastError()` + `buildBridgeError()` 提供精确失败原因 |
 | `IGodModeManager.Default` 内联创建 | 静态常量 `FALLBACK` 复用，避免临时对象 |
 | 无 `logError` 死亡检测 | `DeadObjectException` 或 `pingBinder()` 失败时调用 `markServiceDead()` |
 | 无 `removeObserver()` | 新增 `removeObserver()` 方法，支持 ViewModel 生命周期取消注册 |
@@ -468,33 +509,105 @@ private IGodModeManager ensureService() {
     synchronized (this) {
         if (mBinder != null && mBinder.isBinderAlive()) return mGMM;
 
-        IBinder service = XServiceManager.getService("godmode");
+        // 自 e8e72a6：connectWithRetry 取代直接 getService
+        IBinder service = connectWithRetry();
         if (service == null) {
             mBinder = null; mGMM = null;
-            return FALLBACK;  // 静默降级
+            mLastError = buildBridgeError();
+            return FALLBACK;
         }
 
         // 3. 注册 Binder 死亡监听
         service.linkToDeath(() -> {
             synchronized (this) {
-                if (mBinder == service) { mBinder = null; mGMM = null; }
+                if (mBinder == service) {
+                    mBinder = null; mGMM = null;
+                    mLastError = "godmode 服务 Binder 已死亡，等待下次重连";
+                }
             }
         }, 0);
 
         mBinder = service;
         mGMM = IGodModeManager.Stub.asInterface(service);
+        mLastError = null;
         return mGMM;
     }
 }
+```
 
+### 连接重试机制（自 `e8e72a6`）
+
+`connectWithRetry()` 在获取服务前先探测桥接并短退避重试：
+
+```java
+private IBinder connectWithRetry() {
+    for (int i = 0; i < 3; i++) {
+        if (!XServiceManager.pingBridge()) {
+            mLastError = buildBridgeError();
+        } else {
+            IBinder service = XServiceManager.getService("godmode");
+            if (service != null) return service;
+            mLastError = buildBridgeError();
+        }
+        if (i < 2) sleepQuietly(i == 0 ? 80L : 160L);
+    }
+    return null;
+}
+```
+
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| 最大重试次数 | 3 | 前两次失败后分别等待 80ms / 160ms |
+| ping 前置探测 | `pingBridge()` | 在 `getService` 前先确认桥接存活 |
+| 失败处理 | `buildBridgeError()` | 每次失败记录诊断信息 |
+
+### 桥接错误诊断（自 `e8e72a6`）
+
+`buildBridgeError()` 根据 `XServiceManager.pingBridge()`、`getRemoteBridgeStatus()` 和 `getLastError()` 的返回信息生成人类可读的错误原因：
+
+| 检测条件 | 返回信息 |
+|----------|---------|
+| `bridgeInstalled == false` | "XServiceManager 桥接未安装，请确认模块已在 LSPosed 的 android 作用域启用并重启系统。" |
+| `systemServer == false` | "XServiceManager 桥接没有运行在 system_server，当前注入进程异常。" |
+| `registeredServiceCount == 0` | "XServiceManager 桥接已安装，但 godmode 服务尚未注册。" |
+| `lastError` 非空 | 拼接桥接内部错误信息 |
+| clipboard 不可访问 | "系统 clipboard 服务不可访问，XServiceManager 无法建立桥接。" |
+| 私有事务未被处理 | "XServiceManager 私有事务未被 clipboard 桥接处理，请确认模块已启用并重启系统。" |
+| godmode 未注册 | "XServiceManager 桥接已连接，但 godmode 服务未注册。" |
+| 兜底 | "XServiceManager 桥接不可用，可能是模块未在 android 作用域启用或 system_server 尚未完成注入。" |
+
+### getLastError()（自 `e8e72a6`）
+
+暴露最近一次失败原因给 UI 层，用于在"未启用模块"弹窗中显示精确的诊断信息：
+
+```java
+public String getLastError() {
+    String error = mLastError;
+    if (error == null || error.trim().isEmpty()) {
+        error = XServiceManager.getLastError();
+    }
+    return error;
+}
+```
+
+`GeneralPreferenceFragment.showEnableModuleDialog()` 调用 `client.getLastError()` 获取错误信息，并显示 `not_active_module_with_reason` 字符串资源。
+
+### logError 增强
+
+### logError 增强（自 `e8e72a6`）
+
+```java
 private void logError(String method, RemoteException e) {
-    // DeadObjectException → Binder 已死，标记重连
     if (e instanceof DeadObjectException
             || mBinder == null || !mBinder.isBinderAlive()) {
         markServiceDead();
     }
+    mLastError = "RuleServiceClient#" + method + " 调用失败: " + e.getMessage();
+    Logger.e(TAG, "RuleServiceClient#" + method + " failed: " + e.getMessage());
 }
 ```
+
+失败时同步记录 `mLastError`，使 UI 层的错误提示更加精确。
 
 ### 新增：removeObserver
 
