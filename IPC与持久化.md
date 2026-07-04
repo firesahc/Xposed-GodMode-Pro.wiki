@@ -10,13 +10,13 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │                                                                          │
 │  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐     │
 │  │ ViewController│   │  RuleServiceClient   │   │IGodModeManager   │     │
-│  │ (UI 编辑)      │──▶│  (DCL 单例)          │──▶│ (Stub.asInterface)│    │
+│  │ (UI 编辑)      │──▶│  (DCL 单例) [ipc]   │──▶│ (Stub.asInterface)│    │
 │  └───────┬───────┘   └──────────────────────┘   └─────────┬────────┘     │
 │          │                    ▲                           │              │
 │          │                    │                      Binder IPC          │
 │  ┌───────────────┐            │                           │              │
 │  │ServiceObserver│────────────┘                           │              │
-│  │(主线程桥接)     │  IObserver (2 回调)                    │              │
+│  │(主线程桥接)[ipc]│  IObserver (2 回调)                   │              │
 │  └───────────────┘                                        │              │
 └───────────────────────────────────────────────────────────┼──────────────┘
                                                             │
@@ -24,7 +24,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │                 SystemServer 进程 (Server)                 │             │
 │                                                           ▼              │
 │  ┌────────────────────────────────────────────────────────────────────┐  │
-│  │                      RuleServiceServer                             │  │
+│  │                   RuleServiceServer [control]                      │  │
 │  │                      (IGodModeManager.Stub)                        │  │
 │  │                                                                    │  │
 │  │  ┌──────────────────┐  ┌────────────────────────────────────────┐  │  │
@@ -660,11 +660,22 @@ boolean checkPermission(String permPackage) {
 
 ## ServiceObserver 主线程桥接
 
-`ServiceObserver` 实现 `IObserver.Stub`，将 Binder 线程回调桥接到主线程。
+`ServiceObserver` 实现 `IObserver.Stub`，将 Binder 线程回调桥接到主线程。重构后不再直接调用 `HookLauncher`，而是通过 `Callback` 接口委托给 `AppInjector`，实现依赖解耦。
 
 ```java
 public final class ServiceObserver extends IObserver.Stub implements Handler.Callback {
+
+    public interface Callback {
+        void onEditModeChanged(boolean enable);
+        void onViewRulesChanged(ActRules actRules);
+    }
+
     private final Handler mHandler = new Handler(Looper.getMainLooper(), this);
+    private final Callback mCallback;
+
+    public ServiceObserver(Callback callback) {
+        mCallback = callback;
+    }
 
     @Override
     public void onViewRuleChanged(String packageName, ActRules actRules) {
@@ -674,16 +685,36 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
     @Override
     public boolean handleMessage(Message msg) {
         if (msg.what == ACTION_EDIT_MODE_CHANGED) {
-            HookLauncher.notifyEditModeChanged((Boolean) msg.obj);
+            mCallback.onEditModeChanged((Boolean) msg.obj);
         } else if (msg.what == ACTION_VIEW_RULES_CHANGED) {
-            HookLauncher.notifyViewRulesChanged((ActRules) msg.obj);
+            mCallback.onViewRulesChanged((ActRules) msg.obj);
         }
         return true;
     }
 }
 ```
 
-`IObserver.Stub` 在 Binder 线程池中接收回调，`Handler(Looper.getMainLooper())` 确保 `HookLauncher` 的状态更新在主线程完成，避免 UI 操作的线程安全问题。
+`IObserver.Stub` 在 Binder 线程池中接收回调，`Handler(Looper.getMainLooper())` 确保主线程执行。`Callback` 接口由 `AppInjector` 注入具体实现，取代了原先对 `HookLauncher` 的静态依赖，便于测试替换和跨模块复用。
+
+---
+
+## ModuleLifecycle 状态机
+
+`ModuleLifecycle`（`com.kaisar.xposed.godmode.control`）管理 GodModePro 模块在系统服务中的生命周期状态。定义以下状态转换：
+
+| 状态 | 说明 |
+|------|------|
+| `UNINITIALIZED` | 初始态，服务尚未启动 |
+| `STARTING` | 服务正在初始化 |
+| `RUNNING` | 正常运行，IPC 可接受请求 |
+| `SHUTTING_DOWN` | 正在释放资源 |
+| `TERMINATED` | 已终止 |
+
+状态机确保在服务启动/关闭期间，`RuleServiceServer` 不会在未就绪时处理 IPC 请求。
+
+## RuleManager Binder 主通道
+
+`RuleManager`（`com.kaisar.xposed.godmode.runtime`）是运行时模块侧的规则访问入口。它封装了 Binder IPC 主通道调用，并在 IPC 不可用时提供**文件快照兜底**——直接读取磁盘上的 `.rule` 文件作为降级数据源，确保 UI 层在桥接未就绪时仍能展示历史规则。
 
 ---
 
@@ -762,17 +793,19 @@ if (!mOrphanCleanPending) {
 
 | 类名 | 角色 | 所在模块 |
 |------|------|----------|
-| `RuleServiceServer` | AIDL Stub 实现，服务端中央控制器 | app |
-| `RuleServiceClient` | DCL 单例，客户端代理 | app |
-| `WorkflowOrchestrator` | Handler 异步编排调度 | app |
-| `RuleCacheManager` | synchronized 内存缓存 | app |
-| `RulePersistManager` | 原子写入 + JSON/Bitmap 持久化 | app |
-| `ObserverRegistry` | RemoteCallbackList 跨进程观察者 | app |
-| `PermissionEnforcer` | UID 校验 | app |
-| `ServiceObserver` | 主线程桥接 | app |
+| `RuleServiceServer` | AIDL Stub 实现，服务端中央控制器 | control |
+| `RuleServiceClient` | DCL 单例，客户端代理 | ipc |
+| `WorkflowOrchestrator` | Handler 异步编排调度 | control |
+| `RuleCacheManager` | synchronized 内存缓存 | control |
+| `RulePersistManager` | 原子写入 + JSON/Bitmap 持久化 | control |
+| `ObserverRegistry` | RemoteCallbackList 跨进程观察者 | control |
+| `PermissionEnforcer` | UID 校验 | control |
+| `ServiceObserver` | 主线程桥接 | ipc |
 | `SharedViewModel` | IPC 观察者注册/注销 + 规则数据驱动 UI | app |
 | `IGodModeManager` | AIDL 服务接口 (15 方法) | app/aidl |
 | `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
 | `XServiceManager` | 系统服务注入框架 | libxservicemanager |
 | `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |
 | `Logger` | 日志工具类 | engine |
+| `ModuleLifecycle` | 模块状态机，管理启动/运行/终止状态 | control |
+| `RuleManager` | Binder 主通道 + 文件快照兜底 | runtime |

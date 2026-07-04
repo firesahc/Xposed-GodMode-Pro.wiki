@@ -1,6 +1,6 @@
 # Xposed 钩子清单
 
-模块通过 Xposed 框架在目标应用进程注入以下钩子。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
+模块通过 Xposed 框架在目标应用进程注入以下钩子。入口点为 `inject` 包下的 `ModuleBootstrap`，负责协调 Zygote 初始化、系统服务注入及目标应用注入。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
 
 ## 注入点总览
 
@@ -23,23 +23,23 @@
 initZygote()
   └─ ModuleResources.init() — 准备模块资源 (AssetManager)
 
-handleLoadPackage(lpparam)
+ModuleBootstrap.handleLoadPackage(lpparam)  [inject]
   ├─ "android" & !isFirstApplication
   │    └─ 输出跳过日志（区分"未激活"与"初始化被跳过"）
   │
   ├─ "android" & isFirstApplication (system_server)
-  │    └─ bootstrapSystemService()
+  │    └─ ServiceBootstrapper.bootstrap()
   │        ├─ XServiceManager.setLogDelegate()
   │        ├─ XServiceManager.initForSystemServer()
   │        │   └─ installClipboardTransactionHook()
   │        ├─ XServiceManager.registerService("godmode", RuleServiceServer)
   │        └─ XServiceManager.flushRegisteredServices()
   │
-  └─ 普通应用 → injectIntoTargetApp()
+  └─ 普通应用 → AppInjector.inject()
        ├─ hookActivityOnResume() — 记录当前 Activity
        ├─ hookActivityOnCreate() — 注入资源 + 显示面板
-       ├─ registerHooks()
-       │    ├─ LifecycleObserver (Activity 生命周期 + 规则应用)
+       ├─ HookRegistry.registerAll()  [inject/hooks]
+       │    ├─ LifecycleHooks (Activity 生命周期 + 规则应用)
        │    ├─ DebugLayoutHook (调试布局边界)
        │    ├─ TouchHook (触摸事件拦截)
        │    └─ ActivityKeyHook (音量键事件)
@@ -50,7 +50,7 @@ handleLoadPackage(lpparam)
 
 | Hook | 拦截点 | 功能 |
 |------|--------|------|
-| **LifecycleObserver** | `onPostResume` / `onDestroy` | Activity 生命周期监听 + 规则应用/撤销 + EventBus 订阅规则变更 |
+| **LifecycleHooks** | `onPostResume` / `onDestroy` | Activity 生命周期监听 + 规则应用/撤销 + EventBus 订阅规则变更 |
 | **DebugLayoutHook** | `SystemProperties.get` / `DisplayProperties.debug_layout` | 调试布局模式，显示视图边界 |
 | **TouchHook** | `View.dispatchTouchEvent` | 触摸事件拦截，转发到编辑器交互系统 |
 | **ActivityKeyHook** | `Activity.dispatchKeyEvent` | 音量键控制编辑面板和节点导航 |

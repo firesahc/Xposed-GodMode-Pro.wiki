@@ -1,16 +1,16 @@
 ## 概述
 
-Xposed-GodModePro 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `HookLauncher` 同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
+Xposed-GodModePro 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `ModuleBootstrap`（位于 `com.kaisar.xposed.godmode.inject` 包）同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
 
 ## 入口声明
 
 `xposed_init` 配置文件声明入口点：
 
 ```
-com.kaisar.xposed.godmode.injection.HookLauncher
+com.kaisar.xposed.godmode.inject.ModuleBootstrap
 ```
 
-HookLauncher 实现两个接口：
+ModuleBootstrap 实现两个接口：
 
 | 接口 | 阶段 | 职责 |
 |------|------|------|
@@ -31,26 +31,26 @@ public void initZygote(StartupParam startupParam) {
         addAssetPath.invoke(am, startupParam.modulePath);
         moduleRes = new Resources(am, null, null);
     } catch (Exception e) {
-        Logger.e(TAG, "[HookLauncher] Failed to create module Resources via reflection", e);
+        Logger.e(TAG, "[ModuleBootstrap] Failed to create module Resources via reflection", e);
     }
     ModuleResources.init(startupParam.modulePath, moduleRes);
 }
 ```
 
-`ModuleResources.init()` 内部将模块路径和 `Resources` 实例存入 `GmResources` 静态字段。后续在 `injectIntoTargetApp` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodModePro 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodModePro 的布局和字符串资源（用于显示编辑面板）。
+`ModuleResources.init()` 内部将模块路径和 `Resources` 实例存入 `GmResources` 静态字段。后续在 `AppInjector.inject()` 的 `hookActivityOnCreate` 阶段，通过 `ModuleResources.injectInto(activity.getResources())` 反射调用 `AssetManager.addAssetPath()`，将 GodModePro 的 APK 路径注入目标应用的 AssetManager，使目标进程能加载 GodModePro 的布局和字符串资源（用于显示编辑面板）。
 
 > **注意**：旧实现使用 Xposed 框架提供的 `XModuleResources.createInstance()`。该 API 在 Xposed API 89 中被标记为已废弃，因此改为纯反射方案——通过 `AssetManager.class.getDeclaredConstructor().newInstance()` 创建 AssetManager 实例，再反射调用 `addAssetPath()` 添加模块 APK 路径。
 
 ## handleLoadPackage 分流
 
 ```
-handleLoadPackage(lpparam)
+ModuleBootstrap.handleLoadPackage(lpparam)
   │
   ├─ 包名 == "android" & !isFirstApplication
   │   └─ 输出跳过日志（区分"未激活"与"初始化被跳过"）
   │
   ├─ 包名 == "android" & isFirstApplication (system_server)
-  │   └─ bootstrapSystemService()
+  │   └─ ServiceBootstrapper.bootstrap()          // 原 bootstrapSystemService()
   │       ├─ XServiceManager.setLogDelegate()    — 桥接日志
   │       ├─ XServiceManager.initForSystemServer()  ← 返回 boolean
   │       │   ├─ 成功 → 继续
@@ -61,14 +61,14 @@ handleLoadPackage(lpparam)
   │           └─ "godmode" 服务创建并加入 sCache
   │
   └─ 普通应用
-      └─ injectIntoTargetApp(lpp, packageName)
+      └─ AppInjector.inject(lpp, packageName)     // 原 injectIntoTargetApp()
           ├─ hookActivityOnResume()
           ├─ hookActivityOnCreate()
-          ├─ registerHooks()
+          ├─ HookRegistry.registerAll()            // 原 registerHooks()
           └─ registerObserver()
 ```
 
-### "android" 包 → bootstrapSystemService()
+### "android" 包 → ServiceBootstrapper.bootstrap()
 
 当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。首先检查 `isFirstApplication` 标志：如果为 `false`（LSPosed 可能跳过初始化），输出明确警告日志区分"未激活"与"初始化被跳过"两种场景。仅当 `isFirstApplication == true` 时才执行注入：
 
@@ -78,20 +78,21 @@ handleLoadPackage(lpparam)
 4. **主动触发创建**：`XServiceManager.flushRegisteredServices()` 立即获取系统 `Context` 并调用 `initializeRegisteredServices()` 创建所有延迟服务。解决旧方案中 clipboard 已注册导致延迟服务永不创建的竞态问题
 5. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
 
-### 普通应用 → injectIntoTargetApp()
+### 普通应用 → AppInjector.inject()
 
 对于非系统应用，执行完整的四步注入流程。
 
 注入前会先检查进程名，只有 `processName == packageName` 的主进程才安装编辑 Hook；非主进程会记录跳过日志并返回。这样可以降低浏览器、WebView 和多进程应用中的全局副作用。阻断列表命中时同样会在安装 Hook 前跳过。
 
-## injectIntoTargetApp 四步注入
+## AppInjector.inject() 四步注入
 
 ```java
-private void injectIntoTargetApp(XC_LoadPackage.LoadPackageParam lpp, String packageName) {
-    hookActivityOnResume();     // 1. 记录当前 Activity
-    hookActivityOnCreate();     // 2. 注入模块资源 + 编辑器面板
-    registerHooks();            // 3. 注册四大 Hook
-    registerObserver(packageName); // 4. IPC 观察者注册
+// AppInjector.inject() 内部实现，由 ModuleBootstrap.handleLoadPackage() 调用
+void inject(XC_LoadPackage.LoadPackageParam lpp, String packageName) {
+    hookActivityOnResume();         // 1. 记录当前 Activity
+    hookActivityOnCreate();         // 2. 注入模块资源 + 编辑器面板
+    HookRegistry.registerAll();     // 3. 注册四大 Hook
+    registerObserver(packageName);  // 4. IPC 观察者注册
 }
 ```
 
@@ -99,7 +100,7 @@ private void injectIntoTargetApp(XC_LoadPackage.LoadPackageParam lpp, String pac
 |------|------|------|
 | 1 | `hookActivityOnResume()` | Hook `Activity.onResume()`，在 `afterHookedMethod` 中调用 `sEditorOrchestrator.setActivity()`，用 `WeakReference<Activity>` 记录当前前台 Activity |
 | 2 | `hookActivityOnCreate()` | Hook `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启（`switchProp.get() == true`），通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板 |
-| 3 | `registerHooks()` | 注册四个核心 Hook：LifecycleObserver、DebugLayoutHook、TouchHook、ActivityKeyHook |
+| 3 | `HookRegistry.registerAll()` | (原 `registerHooks()`) 注册四个核心 Hook：LifecycleObserver、DebugLayoutHook、TouchHook、ActivityKeyHook |
 | 4 | `registerObserver()` | 通过 `RuleServiceClient.getDefault().addObserver(packageName, new ServiceObserver())` 注册 IPC 观察者，接收 system_server 推送的编辑模式和规则变更通知 |
 
 ## 四大 Hook 详解
@@ -366,7 +367,7 @@ public final class Property<V> {
 `switchProp.set(enable)` 的调用路径（注意 `notifyEditModeChanged` 中先设置 `switchProp` 再调 `setDisplay()`，因为 `setDisplay()` 内部检查 `!mSwitchProp.get()` 守卫，若 `switchProp` 未先更新则工具栏无法显示）：
 
 ```
-HookLauncher.notifyEditModeChanged(true)
+ModuleBootstrap.notifyEditModeChanged(true)
   ├─ switchProp.set(true)                     // 先设置开关属性，触发 Property 链
   └─ EditorOrchestrator.setDisplay(true)      // 再更新显示（此时 switchProp 已为 true）
     → notifyPropertyHasChanged(true)
@@ -500,42 +501,42 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 │                     GodModePro 生命周期与 Hook 架构总图                      │
 └───────────────────────────────────────────────────────────────────────────┘
 
- Zygote 阶段:
- ┌───────────────────────────────────────┐
- │  HookLauncher.initZygote()            │
- │  → ModuleResources.init()             │
- │    → 反射创建 AssetManager + Resources │
- └───────────────────────────────────────┘
+  Zygote 阶段:
+  ┌───────────────────────────────────────┐
+  │  ModuleBootstrap.initZygote()         │
+  │  → ModuleResources.init()             │
+  │    → 反射创建 AssetManager + Resources │
+  └───────────────────────────────────────┘
 
- handleLoadPackage 分流:
- ┌──────────────────────────────────────────────────────┐
- │  "android" & !isFirstApplication                     │
- │  → 输出跳过日志（区分"未激活"与"初始化被跳过"）             │
- ├──────────────────────────────────────────────────────┤
- │  "android" & isFirstApplication (system_server)      │
- │  → bootstrapSystemService()                          │
- │    ├─ XServiceManager.setLogDelegate()               │
- │    ├─ XServiceManager.initForSystemServer()          │
- │    │  └─ installClipboardTransactionHook()           │
- │    ├─ XServiceManager.registerService("godmode", ...)│
- │    └─ XServiceManager.flushRegisteredServices()      │
- │      → RuleServiceServer                             │
- │        ├─ RuleCacheManager                           │
- │        ├─ RulePersistManager                         │
- │        ├─ ObserverRegistry                           │
- │        └─ WorkflowOrchestrator                       │
- └──────────────────────────────────────────────────────┘
-                    │
- ┌───────────────────────────────────────┐
- │  普通应用                              │
- │  → injectIntoTargetApp()              │
- │    ├─ hookActivityOnResume()          │
- │    ├─ hookActivityOnCreate()          │
- │    │   → ModuleResources.injectInto() │
- │    │   → EditorOrchestrator.setDisplay│
- │    ├─ registerHooks()                 │
- │    └─ registerObserver()              │
- └───────────────────────────────────────┘
+  handleLoadPackage 分流:
+  ┌──────────────────────────────────────────────────────┐
+  │  "android" & !isFirstApplication                     │
+  │  → 输出跳过日志（区分"未激活"与"初始化被跳过"）             │
+  ├──────────────────────────────────────────────────────┤
+  │  "android" & isFirstApplication (system_server)      │
+  │  → ServiceBootstrapper.bootstrap()                   │
+  │    ├─ XServiceManager.setLogDelegate()               │
+  │    ├─ XServiceManager.initForSystemServer()          │
+  │    │  └─ installClipboardTransactionHook()           │
+  │    ├─ XServiceManager.registerService("godmode", ...)│
+  │    └─ XServiceManager.flushRegisteredServices()      │
+  │      → RuleServiceServer                             │
+  │        ├─ RuleCacheManager                           │
+  │        ├─ RulePersistManager                         │
+  │        ├─ ObserverRegistry                           │
+  │        └─ WorkflowOrchestrator                       │
+  └──────────────────────────────────────────────────────┘
+                     │
+  ┌───────────────────────────────────────────┐
+  │  普通应用                                  │
+  │  → AppInjector.inject()                   │
+  │    ├─ hookActivityOnResume()              │
+  │    ├─ hookActivityOnCreate()              │
+  │    │   → ModuleResources.injectInto()     │
+  │    │   → EditorOrchestrator.setDisplay    │
+  │    ├─ HookRegistry.registerAll()          │
+  │    └─ registerObserver()                  │
+  └───────────────────────────────────────────┘
 
  注册的 Hook:
  ┌───────────────────────────────────────────────┐
@@ -586,11 +587,11 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │          + WeakHashMap 防重复                          │
  └───────────────────────────────────────────────────────┘
 
- Property 响应式链:
- ┌──────────────┐
- │ switchProp   │  ← HookLauncher.switchProp (static)
- │ (AtomicRef)  │
- └──────┬───────┘
+  Property 响应式链:
+  ┌──────────────┐
+  │ switchProp   │  ← ModuleBootstrap.switchProp (static)
+  │ (AtomicRef)  │
+  └──────┬───────┘
         │ set(true/false)
         │
         ├──→ EditorOrchestrator.onPropertyChange (编辑模式开关)
@@ -608,17 +609,23 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
 ## 核心类一览
 
-| 类 | 职责 |
-|----|------|
-| `HookLauncher` | Xposed 主入口，包分流、注入编排 |
-| `GodModeApplication` | Application 子类，安装崩溃捕获 |
-| `ViewController` | 视图分发器，将规则分发到 engine 执行器 |
-| `LifecycleObserver` | Activity 生命周期监听 + 规则应用/撤销 |
-| `ModuleResources` | 模块资源管理（跨进程资源注入） |
-| `ServiceObserver` | IPC 观察者，主线程桥接 |
-| `PropertyEditorPanel` | 属性编辑面板 UI 管理 |
-| `BlockHandler` | 粒子动画 + 屏蔽流程编排 |
-| `PreviewHandler` | 预览模式状态管理 |
+| 类 | 包路径 | 职责 |
+|----|--------|------|
+| `ModuleBootstrap` | `inject/` | Xposed 主入口，包分流、注入编排 |
+| `ServiceBootstrapper` | `inject/` | system_server 服务引导（原 `bootstrapSystemService()`） |
+| `AppInjector` | `inject/` | 目标应用注入编排（原 `injectIntoTargetApp()`） |
+| `HookRegistry` | `inject/` | 四大 Hook 统一注册（原 `registerHooks()`） |
+| `LifecycleObserver` | `inject/hooks/` | Activity 生命周期监听 + 规则应用/撤销 |
+| `DebugLayoutHook` | `inject/hooks/` | 调试布局模式 |
+| `TouchHook` | `inject/hooks/` | 触摸事件拦截 |
+| `ActivityKeyHook` | `inject/hooks/` | 音量键控制 |
+| `ModuleResources` | `inject/` | 模块资源管理（跨进程资源注入） |
+| `ViewController` | `runtime/` | 视图分发器，将规则分发到 engine 执行器 |
+| `EditorOrchestrator` | `editor/` | 编辑面板协调器 |
+| `BlockHandler` | `editor/` | 粒子动画 + 屏蔽流程编排 |
+| `PreviewHandler` | `editor/` | 预览模式状态管理 |
+| `ServiceObserver` | `ipc/` | IPC 观察者，主线程桥接 |
+| `GodModeApplication` | — | Application 子类，安装崩溃捕获 |
 
 ## 关键设计决策总结
 

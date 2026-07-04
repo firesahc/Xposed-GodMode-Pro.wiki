@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.3.0, versionCode=46)
+  ├── AboutFragment — 版本信息 (v6.7.0, versionCode=50)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -155,19 +155,28 @@ onCreatePreferences() [主线程]
 ### 当前版本
 
 ```
-versionCode: 46
-versionName: 6.3.0
+versionCode: 50
+versionName: 6.7.0
 ```
 
 ### 模块构建
 
-项目包含三个模块：
+项目包含三个 Gradle 模块，app 模块内部采用六层包架构：
 
 ```
 Xposed-GodModePro/
-├── app/                   # Xposed 模块主工程（AIDL + UI + 注入）
-├── engine/                # 规则引擎库（匹配器 + 执行器 + 事件总线）
-└── libxservicemanager/    # 系统服务注入框架
+├── app/                   # Xposed 模块主工程（AIDL + 注入 + IPC + 编辑器UI）
+│   └── com.kaisar.xposed.godmode/
+│       ├── control/       # 控制层：编辑模式控制、崩溃处理
+│       ├── data/          # 数据持久层：备份恢复、规则数据管理
+│       ├── editor/        # 编辑器交互系统：面板、手势、遮罩、动画
+│       ├── inject/        # Xposed 注入层：入口、Hook、生命周期
+│       ├── ipc/           # IPC 通信层：AIDL 客户端/服务端、观察者
+│       ├── runtime/       # 运行时层：规则执行管线、视图分发
+│       ├── ui/            # 表现层：设置界面、导航、规则列表
+│       └── util/          # 通用工具
+├── engine/                # 规则引擎库（匹配器 + 执行器 + 事件总线 + 工具）
+└── libxservicemanager/    # 系统服务注入框架（clipboard 私有事务桥）
 ```
 
 构建命令：
@@ -275,7 +284,7 @@ pluginManagement {
 
 ```bash
 # 查看模块核心日志
-logcat -s HookLauncher:D RuleServiceServer:I
+logcat -s ModuleBootstrap:D RuleServiceServer:I
 
 # 查看全部模块日志（全局开关）
 logcat -s GodModePro:D
@@ -284,7 +293,7 @@ logcat -s GodModePro:D
 cat /data/misc/godmode/godmodepro-system_server.log
 
 # 确认注入成功
-logcat -s HookLauncher:D | grep "injection complete"
+logcat -s ModuleBootstrap:D | grep "injection complete"
 ```
 
 成功注入的日志标志：`[GodModePro] injection complete for: com.example.app`
@@ -344,13 +353,13 @@ Logger.java 自身 (5 条内部 Log.w()) GodModePro           ❌ (防递归)
 
 ```bash
 # 查看特定类的 DEBUG 级别日志
-logcat -s HookLauncher:D
+logcat -s ModuleBootstrap:D
 
 # 查看所有 GodModePro 模块日志（GodModePro 为全局开关）
 logcat -s GodModePro:D
 
 # 组合过滤多个类
-logcat -s HookLauncher:D RuleServiceServer:I
+logcat -s ModuleBootstrap:D RuleServiceServer:I
 ```
 
 `Logger.isLoggable()` 实现：
@@ -379,7 +388,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | 进程 | 文件名 | 开启方式 |
 |------|--------|----------|
 | system_server | `godmodepro-system_server.log` | `RuleServiceServer` 构造时 |
-| 目标 App | `godmodepro-{包名}.log` | `HookLauncher.injectIntoTargetApp()` |
+| 目标 App | `godmodepro-{包名}.log` | `AppInjector.inject()` |
 | GodModePro UI | `godmodepro-{包名}.log` | 同上 |
 
 **目录与权限:** 首次写入时 `ensureWorldAccessible()` 自动创建 `/data/misc/godmode/`：
@@ -406,7 +415,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | `EditorOrchestrator` | 编辑器编排 |
 | `EventBus` | 事件总线 |
 | `FileUtils` | 文件工具 |
-| `HookLauncher` | Xposed 主入口 |
+| `ModuleBootstrap` | Xposed 主入口 |
 | `LifecycleObserver` | Activity 生命周期 |
 | `ModifyApplier` | 修改执行器 |
 | `ModuleResources` | 模块资源管理 |

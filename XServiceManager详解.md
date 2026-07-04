@@ -225,7 +225,7 @@ XServiceManager.registerService("godmode",
 
 ### flushRegisteredServices()
 
-GodModePro 在 `HookLauncher.bootstrapSystemService()` 中主动调用 `flushRegisteredServices()`：
+GodModePro 在 `ServiceBootstrapper.bootstrap()` 中主动调用 `flushRegisteredServices()`：
 
 ```java
 XServiceManager.initForSystemServer();
@@ -415,7 +415,7 @@ XServiceManager 的设计优先保证系统稳定性：桥接失败时让 GodMod
 
 ## 日志接入
 
-XServiceManager 默认使用内部日志委托。GodModePro 在 `HookLauncher.bootstrapSystemService()` 中调用 `setLogDelegate()`，将日志转发到统一 `Logger`：
+XServiceManager 默认使用内部日志委托。GodModePro 在 `ServiceBootstrapper.bootstrap()` 中调用 `setLogDelegate()`，将日志转发到统一 `Logger`：
 
 ```java
 XServiceManager.setLogDelegate(new XServiceManager.LogDelegate() {
@@ -430,6 +430,6 @@ XServiceManager.setLogDelegate(new XServiceManager.LogDelegate() {
 
 常用排查点：
 
-- `logcat -s XServiceManager:D HookLauncher:D RuleServiceServer:I`
+- `logcat -s XServiceManager:D ModuleBootstrap:D RuleServiceServer:I`
 - system_server 文件日志：`/data/misc/godmode/godmodepro-system_server.log`
 - 成功安装桥接时会出现类似 `clipboard transaction bridge installed` 的日志。
