@@ -464,8 +464,9 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 用户点击"屏蔽" → performBlock(activity, container)
   → 截取当前界面快照 (BitmapUtils.snapshotView)
   → BlockHandler.execute():
-      1. createRule: RuleRecordFactory.makeRemoveRule(view)
-         捕获 viewClass, depth, x, y, width, height, text, resourceName, activityClass
+      1. createRule: RuleRecordFactory.makeRemoveRule(view, isInfoFlowMode)
+          捕获 viewClass, depth, x, y, width, height, text, resourceName, activityClass
+          isInfoFlowMode 由 ModuleBootstrap.getEditorOrchestrator().isInfoFlowMode() 提供
       2. ParticleView: 创建粒子破碎动画视图
          particleView.attachToContainer(container)  // 添加到 DecorView
          particleView.boom(view)                     // 开始粒子动画
@@ -473,7 +474,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
          viewRule.visibility = View.GONE
          ViewController.applyRule(view, viewRule)   // 立即隐藏目标视图
       4. onAnimationEnd:
-         BitmapUtils.drawRuleMask(snapshot, viewRule) // 在快照上绘制屏蔽标记
+          BitmapUtils.drawRectMask(snapshot, viewRule.x, viewRule.y, viewRule.width, viewRule.height) // 在快照上绘制屏蔽标记
          particleView.detachFromContainer()           // 移除粒子视图
          TaskExecutor.executeIo(() → {
            RuleServiceClient.writeRule(packageName, viewRule, snapshot) // IPC 持久化

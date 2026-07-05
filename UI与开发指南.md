@@ -405,7 +405,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 |-----|--------|
 | `GodModePro` | Logger.java 内部（仅基础设施日志，约 5 条） |
 | `XServiceManager` | XServiceManager 直调 |
-| `BackupUtils` | 规则备份/恢复 |
+| `RuleBackupManager` | 规则备份/恢复 |
 | `BlockHandler` | 屏蔽操作 |
 | `BlockListChecker` | 禁用列表检查 |
 | `Clipboard` | 剪贴板工具 |
