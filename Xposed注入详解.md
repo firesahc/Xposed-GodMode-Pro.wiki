@@ -620,7 +620,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 | `TouchHook` | `inject/hooks/` | 触摸事件拦截 |
 | `ActivityKeyHook` | `inject/hooks/` | 音量键控制 |
 | `ModuleResources` | `inject/` | 模块资源管理（跨进程资源注入） |
-| `ViewController` | `runtime/` | 视图分发器，将规则分发到 engine 执行器 |
+| `ViewController` | `orchestrator/` | 视图分发器，将规则分发到 engine 执行器 |
 | `EditorOrchestrator` | `editor/` | 编辑面板协调器 |
 | `BlockHandler` | `editor/` | 粒子动画 + 屏蔽流程编排 |
 | `PreviewHandler` | `editor/` | 预览模式状态管理 |
