@@ -267,7 +267,7 @@ pluginManagement {
 1. **`IGodModeManager.aidl`** — 声明新方法
 2. **`RuleServiceServer`** — 实现 `Stub` 中的对应方法
 3. **`RuleServiceClient`** — 添加代理方法（app 端调用入口）
-4. **`WorkflowOrchestrator`** — 添加异步处理消息和 handler 方法（如需异步 I/O）
+4. **`RuleRepository`** — 添加异步处理消息和 handler 方法（如需异步 I/O）
 
 ---
 
@@ -423,8 +423,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | `PreviewHandler` | 预览处理器 |
 | `PropertyEditorPanel` | 属性编辑面板 |
 | `RemoveGestureHandler` | 移除拖拽手势 |
-| `RuleCacheManager` | 规则缓存 |
-| `RulePersistManager` | 规则持久化 |
+| `RuleRepository` | 规则仓库（RuleCache + RuleStore） |
 | `RuleRecordDetailsFragment` | 规则详情页 |
 | `RuleRecordFactory` | 规则工厂 |
 | `RuleRecordListFragment` | 规则列表页 |
@@ -435,4 +434,4 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | `ToolbarPrefsManager` | 工具栏偏好 |
 | `ViewController` | 视图分发器 |
 | `ViewCompat` | View 兼容工具 |
-| `WorkflowOrchestrator` | 工作流编排 |
+| `RuleRepository` | 规则仓库 |

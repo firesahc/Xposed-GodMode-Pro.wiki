@@ -482,7 +482,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
          })
 ```
 
-完整 IPC 写路径：`RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `WorkflowOrchestrator.writeRule()` → `RuleCacheManager.updateCache()` + `RulePersistManager.safePersistRules()` + `ObserverRegistry.notifyViewRuleChanged()`。
+完整 IPC 写路径：`RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository.handleWriteRule()` → `RuleCache.applyRule()` + `RuleStore.safePersist()` + `ObserverRegistry.notifyViewRuleChanged()`。
 
 ## PreviewHandler 预览
 
@@ -522,10 +522,9 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
   │    ├─ XServiceManager.registerService("godmode", ...)│
   │    └─ XServiceManager.flushRegisteredServices()      │
   │      → RuleServiceServer                             │
-  │        ├─ RuleCacheManager                           │
-  │        ├─ RulePersistManager                         │
-  │        ├─ ObserverRegistry                           │
-  │        └─ WorkflowOrchestrator                       │
+   │        ├─ RuleRepository (RuleCache + RuleStore)       │
+   │        ├─ ObserverRegistry                           │
+   │        └─ 
   └──────────────────────────────────────────────────────┘
                      │
   ┌───────────────────────────────────────────┐

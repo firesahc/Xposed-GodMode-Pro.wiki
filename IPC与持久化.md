@@ -27,19 +27,17 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │  │                   RuleServiceServer [control]                      │  │
 │  │                      (IGodModeManager.Stub)                        │  │
 │  │                                                                    │  │
-│  │  ┌──────────────────┐  ┌────────────────────────────────────────┐  │  │
-│  │  │PermissionEnforcer│  │      WorkflowOrchestrator              │  │  │
-│  │  │(UID→包名校验)     │  │  (HandlerThread "work-thread")         │  │  │
-│  │  └──────────────────┘  │  ┌─────────────────┐ ┌──────────────┐  │  │  │
-│  │                        │  │RuleCacheManager │ │RulePersist   │  │  │  │
-│  │                        │  │(ReentrantRead   │ │Manager       │  │  │  │
-│  │                        │  │ WriteLock)      │ │(原子写入)     │  │  │  │
-│  │                        │  │                 │ │(原子写入)     │  │  │  │
-│  │                        │  ├─────────────────┤ ├──────────────┤  │  │  │
-│  │                        │  │ObserverRegistry │ │              │  │  │  │
-│  │                        │  │(RemoteCallback) │ │              │  │  │  │
-│  │                        │  └─────────────────┘ └──────────────┘  │  │  │
-│  │                        └────────────────────────────────────────┘  │  │
+ │  │  ┌──────────────────┐  ┌────────────────────────────────────────┐  │  │
+ │  │  │PermissionEnforcer│  │            RuleRepository               │  │  │
+ │  │  │(UID→包名校验)     │  │  (HandlerThread "work-thread")          │  │  │
+ │  │  └──────────────────┘  │  ┌─────────────────┐ ┌────────────────┐  │  │  │
+ │  │                        │  │   RuleCache     │ │   RuleStore    │  │  │  │
+ │  │                        │  │  (内存缓存)       │ │  (原子写入)     │  │  │  │
+ │  │                        │  ├─────────────────┤ └────────────────┘  │  │  │
+ │  │                        │  │ObserverRegistry │                      │  │  │
+ │  │                        │  │(RemoteCallback) │                      │  │  │
+ │  │                        │  └─────────────────┘                      │  │  │
+ │  │                        └────────────────────────────────────────┘  │  │
 │  └────────────────────────────────────────────────────────────────────┘  │
 │                                                                          │
 │  ┌──────────────────────────────────────────────────────────────────┐    │
@@ -141,8 +139,7 @@ public RuleServiceServer(Context context) {
     mLogger = Logger.getLogger("RuleServiceServer");
     mContext = context;
     mPermissionEnforcer = new PermissionEnforcer(context);
-    mCacheManager = new RuleCacheManager(mGson, ...);
-    mOrchestrator = new WorkflowOrchestrator(mGson, ..., mCacheManager,
+    mRuleRepository = new RuleRepository(mGson, ...,
         items -> mToolbarHiddenItems = items);
     Logger.setWriter((level, tag, msg, timestamp) -> {
         GodModeLog.write(level, "system_server", tag, msg, timestamp);
@@ -156,8 +153,8 @@ public RuleServiceServer(Context context) {
 
 每个 AIDL 方法在入口处调用 `mPermissionEnforcer.enforcePermission()` 进行权限校验，然后：
 
-- **写操作** → 委托给 `mOrchestrator` 异步处理
-- **查询操作** → 直接从 `mCacheManager` 读取缓存
+- **写操作** → 委托给 `mRuleRepository` 的 `RuleStore` 异步处理
+- **查询操作** → 直接从 `mRuleRepository` 的 `RuleCache` 读取缓存
 
 ```
 ┌─ AIDL 方法入口
@@ -167,102 +164,31 @@ public RuleServiceServer(Context context) {
 │   └─ 拒绝 ──▶ 抛 SecurityException
 │
 ├─ 写操作 (writeRule / deleteRule 等)
-│   └─ mOrchestrator.handleXxx()  ← 异步到 work-thread
+│   └─ mRuleRepository.handleXxx()  ← 异步到 work-thread
 │
 └─ 查询操作 (getRules / getAllRules 等)
-    └─ mCacheManager.getXxx()  ← 直接读缓存
+    └─ mRuleRepository.getXxx()  ← 直接读缓存
 ```
 
 ---
 
-## WorkflowOrchestrator Handler 编排
+## RuleRepository 规则仓库
 
-`WorkflowOrchestrator` 是整个服务端的异步调度核心。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。提供 `shutdown()` 方法用于释放工作线程资源：`removeCallbacksAndMessages(null)` + `quitSafely()`，由 `RuleServiceServer.shutdown()` 委托调用。
+`RuleRepository` 是整个服务端的核心仓储，整合了内存缓存、磁盘持久化和观察者通知三大职责。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。内部包含 `RuleCache`（内存缓存）和 `RuleStore`（磁盘读写）两个内嵌组件。
 
-### 消息代码表（8 种）
+### RuleCache 内存缓存
 
-| 常量 | 值 | 用途 |
-|------|-----|------|
-| `LOAD_RULES` | `0x00001` | 启动时加载磁盘规则 |
-| `WRITE_RULE` | `0x00002` | 新增/覆盖规则 |
-| `DELETE_RULE` | `0x00004` | 单条规则删除 |
-| `DELETE_RULES` | `0x00008` | 清空某包全部规则 |
-| `UPDATE_RULE` | `0x00010` | 更新规则（不含图片） |
-| `CLEAN_OBSERVERS` | `0x00020` | 清理死亡观察者 |
-| `CLEAN_ORPHANS` | `0x00040` | 清理孤儿图片 |
-| `MSG_DEBOUNCE_WRITE` | `0x1000` | 防抖持久化写入（来自 RulePersistManager） |
+`RuleCache` 使用 `synchronized` 对 `mAppRulesCache` 的所有 CRUD 操作加锁，提供线程安全的内存规则缓存。
 
-### writeRuleAsync 两路分支（去链式消息）
+#### 规则替换合并策略
 
-```
-writeRuleAsync(packageName, viewRule, snapshot)
-  │
-  ├─ 带快照分支:
-  │   └─ 直接通过 Handler 发送 WRITE_RULE 消息
-  │       └─ handleWriteRule() [work-thread 上执行]
-  │           ├─ 1. 查询缓存中旧 imagePath（只读）
-  │           ├─ 2. 删除旧图片文件
-  │           ├─ 3. I/O: 保存新 Bitmap 为 .webp ← 失败则 return（缓存未修改，无需回滚）
-  │           ├─ 4. 成功 → 更新缓存（applyRuleToCache，含新 imagePath）
-  │           ├─ 5. 通知观察者 + safePersistRules() 持久化 JSON
-  │           └─ 6. scheduleOrphanCleanup() 调度孤儿清理
-  │
-  └─ 无快照分支:
-      ├─ 同步: mCacheManager.applyRuleToCache() 更新缓存（无 I/O 风险）
-      ├─ 同步: 立即删除 cr.oldImagePath（旧截图文件，避免成为孤儿）
-      └─ Handler → handleWriteRule() [work-thread]
-          ├─ 通知观察者
-          ├─ safePersistRules() 持久化 JSON
-          └─ scheduleOrphanCleanup() 调度孤儿清理
-```
+当 `applyRule()` 找到已存在的规则时（`isSameViewAs()` 匹配），不再直接覆盖替换。如果新规则中 `alias` 为 null 而旧规则中存在，保留旧值的 `alias` 字段，防止因某些路径（如 AIDL 传输）未携带辅助字段导致数据丢失。
 
-**设计要点**：
+#### 防御性拷贝
 
-- **带快照分支**：I/O（saveBitmap）先于缓存更新。如果 saveBitmap 失败，缓存未被修改，无需回滚。消除了旧架构中 saveBitmap 失败后缓存已更新但磁盘无数据的异步链断裂风险
-- **无快照分支**：同步更新缓存（纯内存操作，无失败风险），异步做持久化
-- **旧 UPDATE_IMAGE_PATH 已移除**：原架构走两步链式消息（WRITE_RULE → saveBitmap → UPDATE_IMAGE_PATH → updateCache），其中 UPDATE_IMAGE_PATH 消息被移除，合并为单 handler 执行
-- 所有文件 I/O 和 IPC 通知仍在 work-thread 上执行，不阻塞 AIDL Binder 线程
+所有查询方法返回深拷贝而非内部引用，避免调用方通过返回值修改缓存。
 
----
-
-## RuleCacheManager 线程安全
-
-`RuleCacheManager` 使用 `synchronized` 关键字对 `mAppRulesCache` 的所有 CRUD 操作加锁。
-
-### 规则替换合并策略
-
-当 `applyRuleToCache()` 找到已存在的规则时（`isSameViewAs()` 匹配），不再直接覆盖替换。如果新规则中 `alias` 为 null 而旧规则中存在，保留旧值的 `alias` 字段，防止因某些路径（如 AIDL 传输）未携带辅助字段导致数据丢失。
-
-### 同步锁范围
-
-```java
-synchronized (mAppRulesCache) {
-    // 完整的事务性操作：查找 → 修改 → 序列化 → 快照
-}
-```
-
-锁定范围是整个事务操作（非单方法），确保多步操作的原子性。
-
-### 防御性拷贝
-
-所有查询方法返回的都是深拷贝而非内部引用：
-
-```java
-ActRules getRules(String packageName) {
-    synchronized (mAppRulesCache) {
-        return mAppRulesCache.containsKey(packageName)
-                ? snapshotActRules(mAppRulesCache.get(packageName))
-                : new ActRules();
-    }
-}
-```
-
-- `getAllRules()` → 遍历 `mAppRulesCache` 逐项调用 `snapshotActRules()` 深拷贝（原为 `putAll` 浅拷贝，已被修复）
-- `snapshotActRules()` → `RuleRecord.clone()` 深拷贝每条规则 + null 条目防护
-
-**注意**：旧实现 `getAllRules()` 用 `putAll` 填充副本，内部 `List<RuleRecord>` 引用被共享，调用方可通过返回值修改缓存。当前已全部改为 `snapshotActRules()` 深拷贝。
-
-### isSameViewAs 识别逻辑
+#### isSameViewAs 识别逻辑
 
 定义在 `RuleFields.java` 中，用于判断两条规则是否指向同一个 View：
 
@@ -280,11 +206,9 @@ default boolean isSameViewAs(RuleFields other) {
 
 `depth` 和 `itemPath` 是规则在视图树中的坐标，可能因视图树变化而过期。
 
----
+### RuleStore 原子写入
 
-## RulePersistManager 原子写入
-
-### 原子写入流程
+#### 原子写入流程
 
 ```
 doPersist(packageName, json)
@@ -296,12 +220,12 @@ doPersist(packageName, json)
   └─ setPermissions(0777)              ← 保证跨进程可读写
 ```
 
-### 300ms 防抖合并
+#### 300ms 防抖合并
 
 当大量规则变更在短时间内触发时，只有最后一次变更会被持久化：
 
 ```
-safePersistRules(packageName, json)
+safePersist(packageName, json)
   │
   ├─ synchronized (mPendingWrites):
   │   ├─ 如果已存在待写入队列 → 更新 JSON，调度防抖消息
@@ -312,9 +236,7 @@ safePersistRules(packageName, json)
       └─ mHandle.sendMessageDelayed(..., 300ms)
 ```
 
-`mPendingWrites` 使用 `HashMap<String, String>`（曾为 `WeakHashMap`，因弱引用导致防抖队列中包名可能被 GC 回收引发数据丢失，已修复），键为包名，值为最新 JSON。
-
-### HARDWARE 到 ARGB_8888 转换
+#### HARDWARE 到 ARGB_8888 转换
 
 `HARDWARE` 格式的 Bitmap 不能直接压缩为文件，必须先转换：
 
@@ -331,7 +253,7 @@ saveBitmap(bitmap, dir)
 
 写入完成后用 `CommonUtils.recycleNullableBitmap()` 回收临时 Bitmap。
 
-### 路径穿越验证
+#### 路径穿越验证
 
 ```java
 boolean isValidImagePath(String filePath) {
@@ -351,40 +273,28 @@ boolean isValidImagePath(String filePath) {
 
 防止恶意客户端通过 `openImageFileDescriptor()` 读取系统其他目录的文件。
 
-### getAppRuleFilePath 空文件防护（自 `dce8251d`）
+#### 空文件防护
 
-`getAppRuleFilePath()` 旧实现中，当规则文件不存在时会调用 `file.createNewFile()` 创建一个空文件。这在规则加载阶段会导致严重问题：`loadRuleData()` 扫描到空 `.rule` 文件时会尝试 Gson 反序列化空内容，空 JSON 被解析为空的规则列表，随后触发 `deleteRules()` 调用 `deleteRuleFile()`，删除该空文件。但更严重的是，如果有其他原因导致规则文件在加载时被当作"空规则"处理，会引发 `deleteRules()` 清空该包的全部磁盘数据。
+`getAppRuleFilePath()` 旧实现中，当规则文件不存在时会调用 `file.createNewFile()` 创建一个空文件。这在规则加载阶段会导致严重问题。当前实现在文件不存在时直接抛 `FileNotFoundException`。
 
-**修复（`dce8251d`）：**
+### 规则写入流程
 
-```java
-// 修复前
-String getAppRuleFilePath(String packageName) throws IOException {
-    File file = new File(getAppDataDir(packageName),
-            packageName + RULE_FILE_SUFFIX);
-    if (file.exists() || file.createNewFile()) {  // ← 隐患：创建空文件
-        FileUtils.setPermissions(file, S_IRWXU | S_IRWXG | S_IRWXO, -1, -1);
-        return file.getAbsolutePath();
-    }
-    throw new FileNotFoundException();
-}
-
-// 修复后
-String getAppRuleFilePath(String packageName) throws IOException {
-    File file = new File(getAppDataDir(packageName),
-            packageName + RULE_FILE_SUFFIX);
-    if (file.exists()) {  // ← 仅检查，不创建
-        return file.getAbsolutePath();
-    }
-    throw new FileNotFoundException("规则文件不存在: " + file.getAbsolutePath());
-}
+```
+handleWriteRule(packageName, viewRule, snapshotBitmap)
+  │
+  ├─ 1. 查询缓存中旧 imagePath（只读）
+  ├─ 2. 删除旧图片文件
+  ├─ 3. I/O: 保存新 Bitmap 为 .webp ← 失败则 return（缓存未修改，无需回滚）
+  ├─ 4. 成功 → 更新缓存（applyRule，含新 imagePath）
+  ├─ 5. 通知观察者 + safePersist() 持久化 JSON
+  └─ 6. scheduleOrphanCleanup() 调度孤儿清理
 ```
 
-| 旧方案 | 新方案 |
-|--------|--------|
-| 文件不存在时 `createNewFile()` 创建空文件 | 文件不存在时直接抛 `FileNotFoundException` |
-| 空文件触发 `deleteRules()` 清空数据 | 文件不存在跳过加载 |
-| 无具体异常信息 | `FileNotFoundException` 附带文件完整路径 |
+**设计要点**：
+
+- I/O（saveBitmap）先于缓存更新。如果 saveBitmap 失败，缓存未被修改，无需回滚
+- 所有文件 I/O 和 IPC 通知在 work-thread 上执行，不阻塞 AIDL Binder 线程
+- 旧链式消息架构已合并为单 handler 执行，消除了异步链断裂风险
 
 ---
 
@@ -714,7 +624,7 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 
 ## RuleManager Binder 主通道
 
-`RuleManager`（`com.kaisar.xposed.godmode.runtime`）是运行时模块侧的规则访问入口。它封装了 Binder IPC 主通道调用，并在 IPC 不可用时提供**文件快照兜底**——直接读取磁盘上的 `.rule` 文件作为降级数据源，确保 UI 层在桥接未就绪时仍能展示历史规则。
+`RuleManager`（`com.kaisar.xposed.godmode.runtime`）是运行时模块侧的规则访问入口。它通过 Binder 从 system_server 的 `RuleRepository` 获取规则，是规则获取的单一主通道。
 
 ---
 
@@ -752,13 +662,13 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 
 ```
 RuleServiceServer 构造时:
-  └─ WorkflowOrchestrator 构造 → sendEmptyMessage(LOAD_RULES)
-       └─ RulePersistManager.loadRuleData()
+  └─ RuleRepository 构造 → sendEmptyMessage(LOAD_RULES)
+       └─ RuleStore.loadRuleData()
             ├─ 扫描 /data/misc/godmode/ 目录
             ├─ 读取每个子目录下的 .rule 文件
             ├─ Gson 反序列化为 ActRules
             ├─ 清理空规则列表和空目录
-            └─ 放入 RuleCacheManager 缓存
+            └─ 放入 RuleCache 缓存
 ```
 
 ---
@@ -771,7 +681,7 @@ RuleServiceServer 构造时:
 cleanAllOrphanImages():
   │
   ├─ 扫描 /data/misc/godmode/{pkg}/ 下的所有 .webp 文件
-  ├─ 对比 RuleCacheManager 缓存中引用的图片路径集合
+  ├─ 对比 RuleCache 缓存中引用的图片路径集合
   └─ 删除磁盘上存在但未被任何规则引用的 .webp 文件
 ```
 
@@ -795,9 +705,7 @@ if (!mOrphanCleanPending) {
 |------|------|----------|
 | `RuleServiceServer` | AIDL Stub 实现，服务端中央控制器 | control |
 | `RuleServiceClient` | DCL 单例，客户端代理 | ipc |
-| `WorkflowOrchestrator` | Handler 异步编排调度 | control |
-| `RuleCacheManager` | synchronized 内存缓存 | control |
-| `RulePersistManager` | 原子写入 + JSON/Bitmap 持久化 | control |
+| `RuleRepository` | 规则仓库，整合 RuleCache（内存缓存）+ RuleStore（原子写入）+ ObserverRegistry | control |
 | `ObserverRegistry` | RemoteCallbackList 跨进程观察者 | control |
 | `PermissionEnforcer` | UID 校验 | control |
 | `ServiceObserver` | 主线程桥接 | ipc |
@@ -808,4 +716,4 @@ if (!mOrphanCleanPending) {
 | `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |
 | `Logger` | 日志工具类 | engine |
 | `ModuleLifecycle` | 模块状态机，管理启动/运行/终止状态 | control |
-| `RuleManager` | Binder 主通道 + 文件快照兜底 | runtime |
+| `RuleManager` | Binder 主通道，规则运行时访问入口 | runtime |
