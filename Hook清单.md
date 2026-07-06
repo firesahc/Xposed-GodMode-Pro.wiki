@@ -40,19 +40,21 @@ ModuleBootstrap.handleLoadPackage(lpparam)  [inject]
        ├─ hookActivityOnCreate() — 注入资源 + 显示面板
        ├─ HookRegistry.registerAll()  [inject/hooks]
        │    ├─ LifecycleHooks (Activity 生命周期 + 规则应用)
-       │    ├─ DebugLayoutHook (调试布局边界)
-       │    ├─ TouchHook (触摸事件拦截)
-       │    └─ ActivityKeyHook (音量键事件)
+│    ├─ DebugHooks (调试布局边界)
+│    ├─ TouchHook (触摸事件拦截)
+│    └─ KeyHook (音量键事件)
        └─ registerObserver() — 注册 IPC 观察者
 ```
 
-## 四大 Hook 概览
+## Hook 概览
 
 | Hook | 拦截点 | 功能 |
 |------|--------|------|
-| **LifecycleHooks** | `onPostResume` / `onDestroy` | Activity 生命周期监听 + 规则应用/撤销 + EventBus 订阅规则变更 |
-| **DebugLayoutHook** | `SystemProperties.get` / `DisplayProperties.debug_layout` | 调试布局模式，显示视图边界 |
+| **ActivityResumeHook** | `Activity.onResume` | 记录当前 Activity |
+| **ActivityCreateHook** | `Activity.onCreate` | 注入模块资源 + 编辑面板 |
+| **LifecycleHooks** | `onPostResume` / `onDestroy` | Activity 生命周期事件发布到 EventBus |
+| **DebugHooks** | `SystemProperties.get` / `DisplayProperties.debug_layout` | 调试布局模式，显示视图边界 |
 | **TouchHook** | `View.dispatchTouchEvent` | 触摸事件拦截，转发到编辑器交互系统 |
-| **ActivityKeyHook** | `Activity.dispatchKeyEvent` | 音量键控制编辑面板和节点导航 |
+| **KeyHook** | `Activity.dispatchKeyEvent` | 音量键控制编辑面板和节点导航 |
 
 > 每个 Hook 的详细实现和设计决策见 [Xposed注入详解](Xposed注入详解)。

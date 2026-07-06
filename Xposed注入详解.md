@@ -91,7 +91,7 @@ ModuleBootstrap.handleLoadPackage(lpparam)
 void inject(XC_LoadPackage.LoadPackageParam lpp, String packageName) {
     hookActivityOnResume();         // 1. 记录当前 Activity
     hookActivityOnCreate();         // 2. 注入模块资源 + 编辑器面板
-    HookRegistry.registerAll();     // 3. 注册四大 Hook
+    HookRegistry.registerAll();     // 3. 注册全部 Hook
     registerObserver(packageName);  // 4. IPC 观察者注册
 }
 ```
@@ -100,211 +100,116 @@ void inject(XC_LoadPackage.LoadPackageParam lpp, String packageName) {
 |------|------|------|
 | 1 | `hookActivityOnResume()` | Hook `Activity.onResume()`，在 `afterHookedMethod` 中调用 `sEditorOrchestrator.setActivity()`，用 `WeakReference<Activity>` 记录当前前台 Activity |
 | 2 | `hookActivityOnCreate()` | Hook `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启（`switchProp.get() == true`），通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板 |
-| 3 | `HookRegistry.registerAll()` | (原 `registerHooks()`) 注册四个核心 Hook：LifecycleObserver、DebugLayoutHook、TouchHook、ActivityKeyHook |
+| 3 | `HookRegistry.registerAll()` | (原 `registerHooks()`) 注册六个 Hook：ActivityResumeHook、ActivityCreateHook、LifecycleHooks、DebugHooks、TouchHook、KeyHook |
 | 4 | `registerObserver()` | 通过 `RuleServiceClient.getDefault().addObserver(packageName, new ServiceObserver())` 注册 IPC 观察者，接收 system_server 推送的编辑模式和规则变更通知 |
 
-## 四大 Hook 详解
+## 六大 Hook 详解
 
-### 1. LifecycleObserver — 生命周期观察者
+v6.8+ 将旧版 `LifecycleObserver`（曾兼任 XC_MethodHook 与 EventBus @Subscribe 双重角色）拆分为两个独立组件，实现注入层与编排层的职责分离：
 
-LifecycleObserver 是整个规则应用的生命周期中枢，227 行代码，管理 Activity 的注册、规则应用、防抖调度和 RecyclerView 动态内容处理。
+| 旧类（已移除） | 新架构 |
+|----------------|--------|
+| LifecycleObserver | LifecycleHooks（注入层，纯 XC_MethodHook，发布事件）+ RuleLifecycleManager（编排层，@Subscribe，管理规则生命周期） |
 
-**双重角色：**
+### 1. LifecycleHooks — 生命周期 Hook 集合
 
-- **XC_MethodHook** — 拦截 `Activity.onPostResume` 和 `Activity.onDestroy`
-- **EventBus @Subscribe** — 接收 `RulesChangedEvent` 规则变更事件
+`LifecycleHooks`（`inject/hooks/LifecycleHooks.java`）是注入层的 Activity 生命周期 Hook 集合，不再持有业务逻辑，仅负责将原始 Activity 回调转换为 EventBus 事件。包含三类 Hook：
 
-```java
-LifecycleObserver lifecycleObserver = new LifecycleObserver();
-sEventBus.register(lifecycleObserver);   // EventBus 订阅者注册
-XposedHelpers.findAndHookMethod(Activity.class, "onPostResume", lifecycleObserver);
-XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", lifecycleObserver);
-```
+#### ActivityResumeHook
+拦截 `Activity.onResume()`，在 `afterHookedMethod` 中调用 `sEditorOrchestrator.setActivity()`，用 `WeakReference<Activity>` 记录当前前台 Activity。
 
-#### WeakHashMap<Activity, OnLayoutChangeListener>
+#### ActivityCreateHook
+拦截 `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启，通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板。
 
-```java
-private final WeakHashMap<Activity, OnLayoutChangeListener> mActivities = new WeakHashMap<>();
-```
-
-使用 `WeakHashMap` 持有关键 Activity 引用，确保 Activity 销毁后自动从集合中移除，不会阻止 GC 回收。
-
-#### OnGlobalLayoutListener 注册与注销
-
-- **onPostResume**：Activity 首次 `onPostResume` 时（`!mActivities.containsKey(activity)`），调用 `getDecorView(activity)` 安全获取 DecorView（含 null 防护和异常捕获），创建 `OnLayoutChangeListener`，通过 `decorView.getViewTreeObserver().addOnGlobalLayoutListener(listener)` 注册布局变化监听，将 `activity→listener` 存入 `mActivities`。最后立即调用 `decorView.post(listener::applyRuleIfMatchCondition)` 在下一帧首次应用规则。
-- **onDestroy**：从 `mActivities` 中移除 listener，调用 `removeLayoutListener(activity, listener)` 注销监听（内部检查 `ViewTreeObserver.isAlive()` 防止在已销毁视图树上操作），清理防抖排程。**自 `96ca5028` 起**，额外清除 `ViewController` 中 `CompositeMatcher` 的 RecyclerView 收集缓存（`invalidateRecyclerCache()`），释放对已销毁 DecorView 的弱引用。
-
-#### 辅助方法（v2.0 新增）
+#### LifecycleHooks 主体（XC_MethodHook）
+拦截 `onPostResume` / `onDestroy`，通过 EventBus 发布 `ActivityLifecycleEvent`：
 
 ```java
-private static ViewGroup getDecorView(Activity activity) {
-    // null 安全 + 异常捕获，替代原始的裸露 getDecorView() 调用
-    if (activity == null || activity.getWindow() == null) return null;
-    try {
-        return (ViewGroup) activity.getWindow().getDecorView();
-    } catch (Exception e) {
-        return null;
-    }
-}
+public final class LifecycleHooks extends XC_MethodHook {
+    private final EventBus mEventBus;
 
-private static void removeLayoutListener(Activity activity,
-        OnLayoutChangeListener listener) {
-    if (listener == null) return;
-    ViewGroup decorView = getDecorView(activity);
-    if (decorView == null) return;
-    ViewTreeObserver observer = decorView.getViewTreeObserver();
-    if (observer != null && observer.isAlive()) {
-        observer.removeOnGlobalLayoutListener(listener);
+    @Override
+    protected void afterHookedMethod(MethodHookParam param) {
+        Activity activity = (Activity) param.thisObject;
+        String methodName = param.method.getName();
+        if ("onPostResume".equals(methodName)) {
+            mEventBus.post(new ActivityLifecycleEvent(Type.RESUME, activity));
+        } else if ("onDestroy".equals(methodName)) {
+            mEventBus.post(new ActivityLifecycleEvent(Type.DESTROY, activity));
+        }
     }
 }
 ```
 
-`removeLayoutListener` 的 `isAlive()` 检查防止了 `onDestroy` 时视图树已销毁但仍尝试移除监听器的潜在崩溃。
+注入层只负责「通知」——事件消费与规则应用由编排层的 `RuleLifecycleManager` 完成。
+
+### 2. RuleLifecycleManager — 规则生命周期管理器
+
+`RuleLifecycleManager`（`orchestrator/RuleLifecycleManager.java`）是规则应用的生命周期中枢，通过 EventBus 的 `@Subscribe` 注解消费事件。同时实现 `RecyclerAdapterHook.Delegate` 接口，为 RecyclerView 钩子提供缓存清理和重应用调度。
+
+**职责：**
+
+1. **订阅 `ActivityLifecycleEvent`** — RESUME 时注册 `OnGlobalLayoutListener` 并应用规则，DESTROY 时清理资源
+2. **订阅 `RulesChangedEvent`** — 使用 `RuleDiff.compute()` 计算差集（身份匹配 + 内容变更检测），撤销旧规则、应用新规则
+3. **实现 `RecyclerAdapterHook.Delegate`** — 提供 `clearAllViewControllersCache()` 和 `scheduleReapplyForActivities()` 给 RecyclerView 钩子
+
+#### OnGlobalLayoutListener 注册与守护
+
+`RuleLifecycleManager` 内部类 `OnLayoutChangeListener` 管理 `mActivities`（`WeakHashMap<Activity, OnLayoutChangeListener>`）确保 Activity 销毁后自动回收。
+
+- **RESUME**：首次见到 Activity 时创建 `OnLayoutChangeListener`，注册 `OnGlobalLayoutListener`，调用 `decorView.post()` 在下一帧首次应用规则。同时创建 Activity 级 `ViewController`（缓存隔离）。安装 RecyclerView 钩子（幂等，只装一次）。
+- **DESTROY**：移除 listener、清理 `ViewController` 的 Applier 缓存和 RecyclerView 收集缓存、取消防抖重应用。
 
 #### 双层守卫机制（mApplying + mSelfTriggeredLayout）
 
-`OnLayoutChangeListener` 内部使用两个 `volatile boolean` 标志防止反馈循环：
-
-```java
-private volatile boolean mApplying;              // 同步守卫：同一调用链内防止重入
-volatile boolean mSelfTriggeredLayout;          // 异步守卫：跳过规则应用自身触发的 onGlobalLayout
-
-void applyRuleIfMatchCondition() {
-    if (mApplying) return;
-    mApplying = true;
-    mSelfTriggeredLayout = true;   // 标记：本次 applyRuleBatch 会触发 requestLayout
-    try {
-        ViewController.getDefault().applyRuleBatch(activity, rules,
-                () -> mApplying = false);
-    } catch (Exception e) {
-        mApplying = false;
-        mSelfTriggeredLayout = false;
-    }
-}
-```
-
-**自 `3cfeea17` 起**，`applyRuleIfMatchCondition` 在进入匹配阶段前调用 `CompositeMatcher.invalidateRecyclerCache()` 清除过时的 RecyclerView 收集缓存。这确保 Fragment 切换后新增的 RecyclerView（或被过时缓存遗漏的节点）能在本轮匹配中被重新扫描到。
-
-**反馈循环问题**：`applyRuleBatch` 内部修改 View 属性（`setVisibility(GONE)`、`setAlpha(0)`）会触发 `requestLayout()`，下一次 layout pass 的 `onGlobalLayout` 回调又会进入 `applyRuleIfMatchCondition`，形成跨帧反馈循环。
-
-**双层守卫设计**：
+与旧版 `LifecycleObserver` 机制一致——`OnLayoutChangeListener` 内部使用两个 `volatile boolean` 标志防止反馈循环：
 
 | 守卫 | 作用域 | 拦截对象 | 复位时机 |
 |------|--------|---------|---------|
-| `mApplying`（同步） | 同一调用链 | 递归/重入的 `applyRuleIfMatchCondition` | `onComplete` 回调立即复位 |
-| `mSelfTriggeredLayout`（异步） | 跨帧 | `requestLayout` 延迟触发的下一轮 `onGlobalLayout` | 被拦截的那次 `onGlobalLayout` 回调中复位 |
-
-**触发路径**：
-- `applyRepeatableRulesToBoundItem`（`bindViewHolder` 快速路径）中的 `ViewController.applyRule()` — 会触发 `requestLayout`
-- `applyRuleIfMatchCondition` 中的 `applyRuleBatch` — 批量修改视图触发 `requestLayout`
-- 两条路径都会先设置 `mSelfTriggeredLayout = true`，下一次 `onGlobalLayout` 检测到标志后跳过，精确阻断反馈循环
-
-#### WeakReference<Activity>
-
-`OnLayoutChangeListener` 内部类中用 `WeakReference<Activity>` 持有 Activity 引用，配合 `Preconditions.checkNotNull(activityReference.get())` 做安全访问，防止在 listener 回调时 Activity 已被销毁。
-
-#### 主线程合并排程（scheduleRuleReapplication）
-
-```java
-private void scheduleRuleReapplication(final Activity activity) {
-    synchronized (mPendingReapply) {
-        Runnable existing = mPendingReapply.get(activity);
-        if (existing != null) mDebounceHandler.removeCallbacks(existing);
-        Runnable r = () -> {
-            synchronized (mPendingReapply) { mPendingReapply.remove(activity); }
-            OnLayoutChangeListener listener = mActivities.get(activity);
-            if (listener != null) listener.applyRuleIfMatchCondition();
-        };
-        mPendingReapply.put(activity, r);
-        mDebounceHandler.post(r);
-    }
-}
-```
-
-合并排程机制使用 `WeakHashMap<Activity, Runnable>` 作为队列，每个 Activity 独立排程：
-
-- 旧任务删除：如果该 Activity 已有待执行任务，先 `removeCallbacks` 撤销
-- 新任务加入：创建新 Runnable，投递到主线程消息队列尾部执行
-- 触发路径：
-  - `onPostResume` 首次注册时调用一次
-  - `onRulesChanged` 规则变更时对所有存活 Activity 调度重应用
-  - `installRecyclerViewHooks` 中 RecyclerView 的 `notifyDataSetChanged` 被 Hook，仅对有匹配规则的 Activity 调度重应用
-
-这种方式移除了固定 200ms 等待窗口，但仍能在同一主线程队列内合并重复请求，尽快重新应用规则，减少动态元素先显示再被隐藏或修改的闪烁时间。
+| `mApplying`（同步） | 同一调用链 | 递归/重入 | `onComplete` 回调立即复位 |
+| `mSelfTriggeredLayout`（异步） | 跨帧 | `requestLayout` 触发的下一轮 `onGlobalLayout` | 被拦截的那次 `onGlobalLayout` 回调中复位 |
 
 #### 规则差异计算（onRulesChanged）
 
+使用 `engine` 层的 `RuleDiff.compute()` 替代了旧的手动 `removeAll` 逻辑：
+
 ```
 onRulesChanged(RulesChangedEvent event):
-  1. 空值检查，新规则为 null 直接返回
-  2. equals() 去重 — 如果新旧规则完全一致则跳过
-  3. 计算 diff：
-     for each (activityClass → List<RuleRecord>) :
-       oldRules = mActRules.get(key)
-       oldRules.removeAll(newRules)    // 移除重叠部分
-     → oldRules 中剩余的是"在旧中但不在新中"的 → 需要撤销
-  4. 撤销旧规则：
-     遍历 mActRules 中剩余条目，按 isModifyRule() 分离为 revRemove 和 revModify
-     对 mActivities 中匹配的 Activity 分别调用 revokeRuleBatch
-  5. 清理并应用新规则：
-     mActRules.clear()
-     mActRules.putAll(newActRules)      // 更新缓存
-     对所有匹配 Activity 调用 applyRuleBatch
-   6. 仅对有匹配规则的 Activity 调用 scheduleRuleReapplication（主线程合并排程）
+  1. 空值检查 + equals() 去重
+  2. RuleDiff.compute() 计算：
+     - toRevoke：旧规则中不在新规则内（或内容已变更）的规则
+     - toApply：新规则中新增或内容已变更的规则
+  3. 撤销旧规则 — 按 isModifyRule() 分离，必须在 clearBlockedCache 之前
+  4. clearAllViewControllersCache() — 清除所有 Activity 级 Applier 缓存
+  5. 替换规则集 + 应用新规则
+  6. 防抖重应用（50ms 延迟）
 ```
 
-撤销阶段分离移除规则和修改规则的原因：`revokeRuleBatch` 内部调用 `RemoveApplier.revoke()` 或 `ModifyApplier.revoke()`，两者的恢复逻辑不同。
+#### 防抖重应用调度（50ms）
 
-#### RecyclerView Hook 惰性安装
+合并排程机制移除了固定 200ms 等待窗口，使用 50ms 延迟确保 RecyclerView 完成布局后再执行全树扫描。每个 Activity 独立排程队列，旧任务被新任务覆盖。
 
-```java
-private void installRecyclerViewHooks(Activity activity) {
-    if (mRecyclerViewHooksInstalled) return;  // 全局只装一次
-    try {
-        Class<?> adapterClass = XposedHelpers.findClass(
-            "androidx.recyclerview.widget.RecyclerView$Adapter", activity.getClassLoader());
-        XposedHelpers.findAndHookMethod(adapterClass, "notifyDataSetChanged", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (mActRules.isEmpty()) return;
-                for (Map.Entry<String, List<RuleRecord>> entry : mActRules.entrySet()) {
-                    for (Activity act : mActivities.keySet()) {
-                        if (act != null && !act.isFinishing()
-                                && TextUtils.equals(act.getComponentName().getClassName(), entry.getKey()))
-                            scheduleRuleReapplication(act);
-                    }
-                }
-            }
-        });
-        XposedHelpers.findAndHookMethod(adapterClass, "bindViewHolder",
-                viewHolderClass, int.class, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        View itemView = (View) XposedHelpers.getObjectField(param.args[0], "itemView");
-                        applyRepeatableRulesToBoundItem(itemView);
-                    }
-                });
-        mRecyclerViewHooksInstalled = true;
-    } catch (Throwable t) {
-        // RecyclerView not in classpath — 静默跳过
-    }
-}
-```
+#### RecyclerView Hook 惰性安装（RecyclerAdapterHook）
+
+RecyclerView 的 Xposed Hook 统一由 `RecyclerAdapterHook` 管理，同样使用惰性安装（首次 Activity RESUME 时安装，全局一次）：
+
+- **`notifyDataSetChanged`**：拦截后通过 `RuleLifecycleManager.scheduleReapplyForActivities()` 调度重应用
+- **`bindViewHolder(ViewHolder, int)`**：item 绑定完成后直接对当前 item 应用 repeatable 规则（快速路径），消除元素短暂闪烁
+- **`onViewRecycled(ViewHolder)`**：View 回收时撤销所有已应用规则，防止缓存误命中导致规则逐步吞噬元素
 
 关键设计点：
 
-- **惰性安装**：在第一个 Activity 的 `onPostResume` 时才会尝试安装，而非在 `handleLoadPackage` 时
-- **全局一次性**：`mRecyclerViewHooksInstalled` 标志位确保全局只安装一次 Hook
-- **动态内容保护**：当 `notifyDataSetChanged` 被调用时，仅对有匹配规则的 Activity 重新调度规则
-- **绑定快速路径**：当 `bindViewHolder` 完成后，直接对当前 itemRoot 应用 repeatable 规则，减少等待全局布局回调和整树重扫的闪烁窗口。应用规则后设置 `mSelfTriggeredLayout` 标志，防止本次修改触发的 `onGlobalLayout` 回调引发不必要的全树扫描。
-- **静默降级**：如果目标应用未使用 RecyclerView，`findClass` 抛出异常被捕获，不阻止其他功能
+- **惰性安装**：在第一个 Activity RESUME 时尝试，而非在 `handleLoadPackage` 时
+- **全局一次性**：内部幂等标志确保全局只安装一次 Hook
+- **绑定快速路径**：应用规则后通过 `OnLayoutChangeListener.onRuleApplied()` 设置 `mSelfTriggeredLayout`，防止本次修改触发的 `onGlobalLayout` 回调引发不必要的全树扫描
+- **静默降级**：如果目标应用未使用 RecyclerView/ListView，`findClass` 异常被捕获，不阻止其他功能
 
-### 2. DebugLayoutHook — 调试布局模式
+### 3. DebugHooks — 调试布局模式
 
 采用策略模式处理不同 Android 版本的差异：
 
 ```
-DebugLayoutHook.install(switchProp)
+DebugHooks.install(switchProp)
   ├── Android < 10 (SDK < 29):
   │   └── LegacyHook: Hook SystemProperties.native_get_boolean("debug.layout") → return true
   ├── Android >= 10 (SDK >= 29):
@@ -316,27 +221,27 @@ DebugLayoutHook.install(switchProp)
       └── View.debugDrawFocus → TAG_GM_CMP 标记的 View 跳过绘制
 ```
 
-三个 Hook 内部类（`LegacyHook`、`ModernHook`、`DisplayHook`）继承自 `BaseDebugHook`，该类同时实现了 `Property.OnPropertyChangeListener<Boolean>`，当 `switchProp` 变化时设置 `volatile boolean mDebugLayout` 标志。Hook 回调的 `beforeHookedMethod` 中检查该标志决定是否拦截。
+三个 Hook 内部类（`LegacyHook`、`ModernHook`、`DisplayHook`）同时实现了 `Property.OnPropertyChangeListener<Boolean>`，当 `switchProp` 变化时设置 `volatile boolean mDebugLayout` 标志。Hook 回调的 `beforeHookedMethod` 中检查该标志决定是否拦截。
 
-### 3. TouchHook — 触摸事件拦截
+### 4. TouchHook — 触摸事件拦截
 
-Hook `View.dispatchTouchEvent(MotionEvent)`，将全局触摸事件转发给 `EditorOrchestrator.onTouchEvent()`。在编辑模式下，`TouchHook.beforeHookedMethod()` 中如果触控被处理（返回 `true`），则调用 `param.setResult(true)` 消费事件，阻止事件继续传递给目标应用。
+`InteractionHooks.TouchHook`（`inject/hooks/InteractionHooks.java`）Hook `View.dispatchTouchEvent(MotionEvent)`，将全局触摸事件转发给 `EditorOrchestrator.onTouchEvent()`。在编辑模式下，如果触控被处理（返回 `true`），则调用 `param.setResult(true)` 消费事件，阻止事件继续传递给目标应用。
 
 ```java
-TouchHook touchHook = new TouchHook(sEditorOrchestrator);
+InteractionHooks.TouchHook touchHook = new InteractionHooks.TouchHook(sEditorOrchestrator);
 switchProp.addOnPropertyChangeListener(sEditorOrchestrator);
 XposedHelpers.findAndHookMethod(View.class, "dispatchTouchEvent", MotionEvent.class, touchHook);
 ```
 
-### 4. ActivityKeyHook — 音量键控制
+### 5. KeyHook — 音量键控制
 
-Hook `Activity.dispatchKeyEvent(KeyEvent)`，在编辑模式下拦截音量键：
+`InteractionHooks.KeyHook`（`inject/hooks/InteractionHooks.java`）Hook `Activity.dispatchKeyEvent(KeyEvent)`，在编辑模式下拦截音量键：
 
 - 音量上/下键（`ACTION_UP` 事件）切换编辑面板的显示状态
 - 在键盘选择模式下（`isKeySelecting()`），音量键的 `ACTION_DOWN` 事件驱动节点导航
 
 ```java
-ActivityKeyHook keyHook = new ActivityKeyHook(sEditorOrchestrator);
+InteractionHooks.KeyHook keyHook = new InteractionHooks.KeyHook(sEditorOrchestrator);
 XposedHelpers.findAndHookMethod(Activity.class, "dispatchKeyEvent", KeyEvent.class, keyHook);
 ```
 
@@ -373,9 +278,9 @@ ModuleBootstrap.notifyEditModeChanged(true)
     → notifyPropertyHasChanged(true)
       → for (OnPropertyChangeListener listener : snapshot)
         → EditorOrchestrator.onPropertyChange(true)  // mIsInEditMode = true
-        → DebugLayoutHook.LegacyHook.onPropertyChange(true)  // mDebugLayout = true
-        → DebugLayoutHook.ModernHook.onPropertyChange(true)   // mDebugLayout = true
-        → DebugLayoutHook.DisplayHook.onPropertyChange(true)  // mDebugLayout = true
+        → DebugHooks.LegacyHook.onPropertyChange(true)  // mDebugLayout = true
+        → DebugHooks.ModernHook.onPropertyChange(true)   // mDebugLayout = true
+        → DebugHooks.DisplayHook.onPropertyChange(true)  // mDebugLayout = true
 ```
 
 `switchProp` 上有 4 个监听者：
@@ -383,9 +288,9 @@ ModuleBootstrap.notifyEditModeChanged(true)
 | 监听者 | 作用 |
 |--------|------|
 | `EditorOrchestrator` | 设置 `mIsInEditMode`，控制编辑面板显示 |
-| `DebugLayoutHook.LegacyHook` | 设置 `mDebugLayout`（Android < 10） |
-| `DebugLayoutHook.ModernHook` | 设置 `mDebugLayout`（Android >= 10） |
-| `DebugLayoutHook.DisplayHook` | 设置 `mDebugLayout`（DisplayProperties） |
+| `DebugHooks.LegacyHook` | 设置 `mDebugLayout`（Android < 10） |
+| `DebugHooks.ModernHook` | 设置 `mDebugLayout`（Android >= 10） |
+| `DebugHooks.DisplayHook` | 设置 `mDebugLayout`（DisplayProperties） |
 
 ## ViewController 规则执行管线
 
@@ -396,7 +301,7 @@ ModuleBootstrap.notifyEditModeChanged(true)
 ```
 RuleRecord (app模块)
   → RuleMapper.toEngine(rule)           // 编译期安全的字段拷贝
-    → RuleMatchSpec (engine DTO, 39个字段)
+    → RuleMatchSpec (engine DTO, 40个字段)
       → getMatchSpec() → MatchSpec      // 给 IMatcher 使用
       → getActionSpec() → ActionSpec    // 给 RuleApplier 使用
 ```
@@ -540,19 +445,22 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
  注册的 Hook:
  ┌───────────────────────────────────────────────┐
- │  1. LifecycleObserver (onPostResume/onDestroy)│
- │     ├─ XC_MethodHook (拦截生命周期)             │
- │     └─ @Subscribe (EventBus 接收规则变更)       │
+ │  1. ActivityResumeHook (onResume)             │
+ │     → 记录当前 Activity                       │
+ │  2. ActivityCreateHook (onCreate)             │
+ │     → 注入模块资源 + 编辑面板                   │
+ │  3. LifecycleHooks (onPostResume/onDestroy)   │
+ │     → 发布 ActivityLifecycleEvent 到 EventBus │
  │                                               │
- │  2. DebugLayoutHook                           │
+ │  4. DebugHooks                                │
  │     ├─ SystemProperties (Legacy/Modern)       │
  │     ├─ DisplayProperties.debug_layout()       │
  │     └─ onDebugDrawMargins 抑制                │
  │                                               │
- │  3. TouchHook (View.dispatchTouchEvent)       │
+ │  5. TouchHook (View.dispatchTouchEvent)       │
  │     → EditorOrchestrator.onTouchEvent()       │
  │                                               │
- │  4. ActivityKeyHook (dispatchKeyEvent)        │
+ │  6. KeyHook (dispatchKeyEvent)                │
  │     → 音量键 → 面板切换/导航                     │
  └───────────────────────────────────────────────┘
 
@@ -566,8 +474,8 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
                            ┌──────────────────────────┘
                            │
                            ▼
- ┌───────────────────────────────────────────────────────┐
- │  LifecycleObserver.onRulesChanged()                   │
+  ┌───────────────────────────────────────────────────────┐
+  │  RuleLifecycleManager.onRulesChanged()                │
  │  ├─ equals 去重                                        │
  │  ├─ 计算 diff (旧规则 removeAll 新规则)                  │
  │  ├─ 撤销旧规则 (按 isModifyRule 分离)                    │
@@ -597,13 +505,13 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
         ├──→ EditorOrchestrator.onPropertyChange (编辑模式开关)
         │     → mIsInEditMode = enable
         │
-        ├──→ DebugLayoutHook.LegacyHook.onPropertyChange
+        ├──→ DebugHooks.LegacyHook.onPropertyChange
         │     → mDebugLayout = enable
         │
-        ├──→ DebugLayoutHook.ModernHook.onPropertyChange
+        ├──→ DebugHooks.ModernHook.onPropertyChange
         │     → mDebugLayout = enable
         │
-        └──→ DebugLayoutHook.DisplayHook.onPropertyChange
+        └──→ DebugHooks.DisplayHook.onPropertyChange
               → mDebugLayout = enable
 ```
 
@@ -614,11 +522,13 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 | `ModuleBootstrap` | `inject/` | Xposed 主入口，包分流、注入编排 |
 | `ServiceBootstrapper` | `inject/` | system_server 服务引导（原 `bootstrapSystemService()`） |
 | `AppInjector` | `inject/` | 目标应用注入编排（原 `injectIntoTargetApp()`） |
-| `HookRegistry` | `inject/` | 四大 Hook 统一注册（原 `registerHooks()`） |
-| `LifecycleObserver` | `inject/hooks/` | Activity 生命周期监听 + 规则应用/撤销 |
-| `DebugLayoutHook` | `inject/hooks/` | 调试布局模式 |
+| `HookRegistry` | `inject/` | 六大 Hook 统一注册（原 `registerHooks()`） |
+| `LifecycleHooks` | `inject/hooks/` | Activity 生命周期 Hook（onResume/onCreate/onPostResume/onDestroy → 发布 EventBus 事件） |
+| `RuleLifecycleManager` | `orchestrator/` | 规则生命周期管理器（@Subscribe 消费事件，应用/撤销规则） |
+| `DebugHooks` | `inject/hooks/` | 调试布局模式 |
+| `InteractionHooks` | `inject/hooks/` | 触摸事件 Hook + 音量键 Hook |
 | `TouchHook` | `inject/hooks/` | 触摸事件拦截 |
-| `ActivityKeyHook` | `inject/hooks/` | 音量键控制 |
+| `KeyHook` (InteractionHooks 内部类) | `inject/hooks/InteractionHooks.java` | 音量键控制 |
 | `ModuleResources` | `inject/` | 模块资源管理（跨进程资源注入） |
 | `ViewController` | `orchestrator/` | 视图分发器，将规则分发到 engine 执行器 |
 | `EditorOrchestrator` | `editor/` | 编辑面板协调器 |

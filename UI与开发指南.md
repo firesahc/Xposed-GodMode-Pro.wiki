@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.7.0, versionCode=50)
+  ├── AboutFragment — 版本信息 (v6.8.0, versionCode=51)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -155,8 +155,8 @@ onCreatePreferences() [主线程]
 ### 当前版本
 
 ```
-versionCode: 50
-versionName: 6.7.0
+versionCode: 51
+versionName: 6.8.0
 ```
 
 ### 模块构建
@@ -289,8 +289,8 @@ logcat -s ModuleBootstrap:D RuleServiceServer:I
 # 查看全部模块日志（全局开关）
 logcat -s GodModePro:D
 
-# 查看 system_server 日志文件
-cat /data/misc/godmode/godmodepro-system_server.log
+# 查看统一日志文件
+cat /data/misc/godmode/godmodepro.log
 
 # 确认注入成功
 logcat -s ModuleBootstrap:D | grep "injection complete"
@@ -370,34 +370,53 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 
 设置 `GodModePro` 的日志级别等于打开全局开关，设置单个类名则精确控制。
 
-### 文件日志
+### 统一文件日志（v6.8+）
 
-每进程按进程名写入独立文件（`Logger` 为每进程静态类，通过 `OutputStreamWriter(new FileOutputStream(f, true), StandardCharsets.UTF_8)` 以 `O_APPEND` 模式写入，显式指定 UTF-8 编码避免平台默认编码不一致问题）。
+GodModePro 采用**统一日志架构**——所有进程的日志最终写入 system_server 中的同一个文件 `/data/misc/godmode/godmodepro.log`，由 `GodModeLog`（位于 `control/` 包）管理：
+
+```
+日志流程:
+  目标 App 进程:
+    Logger.d/i/w/e(TAG, msg)
+      → Logger.dispatch(level, tag, msg)        // 通过单线程 Executor 异步派发
+        → Writer                                  // Logger.setWriter() 注入
+          → RuleServiceClient.forwardLog()        // IPC Binder → system_server
+            → RuleServiceServer.forwardLog()
+              → GodModeLog.write()               // 写入统一文件
+
+  system_server 进程:
+    Logger.d/i/w/e(TAG, msg)
+      → Logger.dispatch(level, tag, msg)
+        → Writer (Lambda: GodModeLog.write 直调)
+          → GodModeLog.write()                   // 同进程直写统一文件
+```
 
 ```
 /data/misc/godmode/
-├── godmodepro-system_server.log           # system_server
-├── godmodepro-system_server.log.1         # 轮转备份 1
-├── godmodepro-system_server.log.2         # 轮转备份 2
-├── godmodepro-com.example.app.log         # 目标 App
-├── godmodepro-com.example.app.log.1
-├── godmodepro-com.kaisar.xposed.godmode.log  # GodModePro UI
-└── ...
+└── godmodepro.log                               # 唯一日志文件（所有进程）
+└── godmodepro.log.bak                           # 轮转备份（超出 2MB 后重命名）
 ```
 
-| 进程 | 文件名 | 开启方式 |
-|------|--------|----------|
-| system_server | `godmodepro-system_server.log` | `RuleServiceServer` 构造时 |
-| 目标 App | `godmodepro-{包名}.log` | `AppInjector.inject()` |
-| GodModePro UI | `godmodepro-{包名}.log` | 同上 |
+| 进程 | 写入方式 | 路径 |
+|------|----------|------|
+| system_server | `GodModeLog.write()` 同进程直写 | `/data/misc/godmode/godmodepro.log` |
+| 目标 App 进程 | IPC `forwardLog()` → system_server → `GodModeLog.write()` | 同上 |
+| GodModePro UI | IPC `forwardLog()` → system_server → `GodModeLog.write()` | 同上 |
 
-**目录与权限:** 首次写入时 `ensureWorldAccessible()` 自动创建 `/data/misc/godmode/`：
+**目录与权限:** 首次写入时自动创建 `/data/misc/godmode/`：
 - 目录设为 owner 可读 + 世界可写/可执行（跨 UID 共享目录创建文件需要）
-- 日志文件设为仅 owner 可读写（0600），各进程只访问自己创建的日志文件
+- 日志轮转使用 `renameTo()` 备份旧文件为新 `.bak` 文件
 
-**日志格式:** `MM-dd HH:mm:ss.SSS D/TAG: message`
+**日志格式:** `MM-dd HH:mm:ss.SSS PID D/TAG: [packageName] message`
 
-**轮转策略:** 2MB 自动滚动 × 3 份，`AtomicBoolean.compareAndSet` 防重入锁，各进程独立轮转，互不影响。
+```
+示例:
+06-14 10:30:45.123 1234 I/RuleServiceServer: [system_server] GMMService started
+06-14 10:30:46.456 5678 I/ModuleBootstrap: [com.coolapk.market] inject into app
+06-14 10:30:46.790 5678 I/RecyclerAdapterHook: [com.coolapk.market] RecyclerView adapter hooks installed
+```
+
+**轮转策略:** 2MB 自动滚动，仅保留 1 份 `.bak` 备份，`AtomicBoolean.compareAndSet` 防重入锁。
 
 ### 关键 TAG 列表
 
@@ -410,13 +429,14 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 | `BlockListChecker` | 禁用列表检查 |
 | `Clipboard` | 剪贴板工具 |
 | `CrashHandler` | 崩溃捕获 |
-| `DebugLayoutHook` | 调试布局模式 |
+| `DebugHooks` | 调试布局模式 |
 | `EditModeController` | 编辑模式控制 |
 | `EditorOrchestrator` | 编辑器编排 |
 | `EventBus` | 事件总线 |
 | `FileUtils` | 文件工具 |
 | `ModuleBootstrap` | Xposed 主入口 |
-| `LifecycleObserver` | Activity 生命周期 |
+| `LifecycleHooks` | Activity 生命周期 Hook（发布事件） |
+| `RuleLifecycleManager` | 规则生命周期管理器（消费事件） |
 | `ModifyApplier` | 修改执行器 |
 | `ModuleResources` | 模块资源管理 |
 | `ObserverRegistry` | 观察者注册表 |

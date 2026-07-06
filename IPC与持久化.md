@@ -178,7 +178,7 @@ public RuleServiceServer(Context context) {
 
 ### RuleCache 内存缓存
 
-`RuleCache` 使用 `synchronized` 对 `mAppRulesCache` 的所有 CRUD 操作加锁，提供线程安全的内存规则缓存。
+`RuleCache` 使用 `ReentrantReadWriteLock` 进行细粒度读写分离锁定（读锁：`getAllRules/getRules/size`；写锁：`applyRule/deleteAll`），提供高并发安全的内存规则缓存。
 
 #### 规则替换合并策略
 
@@ -608,23 +608,71 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 
 ---
 
-## ModuleLifecycle 状态机
+## ModuleLifecycle 分层健康状态机
 
-`ModuleLifecycle`（`com.kaisar.xposed.godmode.control`）管理 GodModePro 模块在系统服务中的生命周期状态。定义以下状态转换：
+`ModuleLifecycle`（`com.kaisar.xposed.godmode.control`）管理 GodModePro 模块的整体健康状态，通过分层健康标签追踪各个子系统的状态。
+
+### 状态定义
 
 | 状态 | 说明 |
 |------|------|
-| `UNINITIALIZED` | 初始态，服务尚未启动 |
-| `STARTING` | 服务正在初始化 |
-| `RUNNING` | 正常运行，IPC 可接受请求 |
-| `SHUTTING_DOWN` | 正在释放资源 |
-| `TERMINATED` | 已终止 |
+| `INIT` | 初始态，模块尚未加载 |
+| `LOADING` | 加载中，各层正在初始化 |
+| `READY` | 正常运行，所有 requiredLayers 全部 HEALTHY |
+| `DEGRADED` | 降级运行，部分层为 DEGRADED 但无 ERROR |
+| `ERROR` | 错误态，至少一层为 ERROR |
 
-状态机确保在服务启动/关闭期间，`RuleServiceServer` 不会在未就绪时处理 IPC 请求。
+### 分层健康标签（Layer）
+
+| 标签 | 说明 |
+|------|------|
+| `CONTROL` | 控制层健康 |
+| `DATA` | 数据层健康 |
+| `INJECTION` | 注入层健康 |
+| `RUNTIME` | 运行时健康 |
+
+### 健康枚举（Health）
+
+| 状态 | 说明 |
+|------|------|
+| `HEALTHY` | 健康 |
+| `DEGRADED` | 降级 |
+| `ERROR` | 错误 |
+| `UNKNOWN` | 初始未知 |
+
+### 状态转换规则
+
+```
+INIT → (外部调用 transition(LOADING)) → LOADING → (allHealthy) → READY
+                                                    ↓ (anyDegraded 且 state != INIT)
+                                                    DEGRADED
+                                                    ↓ (anyError，来自任何非 INIT 状态)
+                                                    ERROR
+ERROR ← (anyError，可从任何状态直接进入)
+DEGRADED ← (anyDegraded 且 state != INIT，可从 LOADING/READY 进入)
+```
+
+**约束：**
+- `READY` 仅在 `LOADING` 状态下且全部 `requiredLayers` HEALTHY 时达到
+- `DEGRADED→READY` 的自动回迁不存在，要求外部手动 `transition(LOADING)` 后重新评估
+- `ERROR` 具有最高优先级，覆盖其他所有状态
+
+### API
+
+| 方法 | 说明 |
+|------|------|
+| `transition(State)` | 直接转换到指定状态 |
+| `markHealthy(Layer)` | 标记指定层为健康，触发 `recomputeOverall()` |
+| `markDegraded(Layer, reason)` | 标记指定层为降级 |
+| `markError(Layer, reason)` | 标记指定层为错误 |
+| `isOperational()` | 检查是否可工作（READY 或 DEGRADED） |
+| `getDiagnostics()` | 获取诊断信息快照 |
+
+状态机在 `RuleServiceServer` 构造时创建，数据加载完成后调用 `markHealthy(Layer)` 更新各层健康状态。
 
 ## RuleManager Binder 主通道
 
-`RuleManager`（`com.kaisar.xposed.godmode.runtime`）是运行时模块侧的规则访问入口。它通过 Binder 从 system_server 的 `RuleRepository` 获取规则，是规则获取的单一主通道。
+`RuleManager`（`com.kaisar.xposed.godmode.orchestrator`）是运行时模块侧的规则访问入口。它通过 Binder 从 system_server 的 `RuleRepository` 获取规则缓存，是规则获取的单一主通道。
 
 ---
 
@@ -634,9 +682,7 @@ public final class ServiceObserver extends IObserver.Stub implements Handler.Cal
 /data/misc/godmode/
 ├── toolbar_prefs.json                     # 工具栏偏好（JSON）
 ├── godmodepro.log                          # 统一日志文件（所有进程，含 system_server）
-├── godmodepro.log.1                        # 日志轮转（2MB × 3 份）
-├── godmodepro.log.2
-├── godmodepro.log.3
+├── godmodepro.log.bak                      # 日志轮转备份（≥ 2MB 时重命名）
 ├── com.example.app/                       # 目标应用包名目录
 │   ├── com.example.app.rule              # JSON 规则文件
 │   ├── 1712345678.webp                   # 屏蔽快照截图 (WebP 80%)
@@ -716,4 +762,4 @@ if (!mOrphanCleanPending) {
 | `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |
 | `Logger` | 日志工具类 | engine |
 | `ModuleLifecycle` | 模块状态机，管理启动/运行/终止状态 | control |
-| `RuleManager` | Binder 主通道，规则运行时访问入口 | runtime |
+| `RuleManager` | Binder 主通道，规则运行时访问入口 | orchestrator |
