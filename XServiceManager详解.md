@@ -431,5 +431,5 @@ XServiceManager.setLogDelegate(new XServiceManager.LogDelegate() {
 常用排查点：
 
 - `logcat -s XServiceManager:D ModuleBootstrap:D RuleServiceServer:I`
-- system_server 文件日志：`/data/misc/godmode/godmodepro-system_server.log`
+- 统一文件日志：`/data/misc/godmode/godmodepro.log`（所有进程汇入同一文件）
 - 成功安装桥接时会出现类似 `clipboard transaction bridge installed` 的日志。

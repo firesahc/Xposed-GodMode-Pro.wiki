@@ -122,7 +122,7 @@ v6.8+ 将旧版 `LifecycleObserver`（曾兼任 XC_MethodHook 与 EventBus @Subs
 拦截 `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启，通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板。
 
 #### LifecycleHooks 主体（XC_MethodHook）
-拦截 `onPostResume` / `onDestroy`，通过 EventBus 发布 `ActivityLifecycleEvent`：
+拦截 `onPostResume` / `onDestroy`，通过 EventBus 发布 `orchestrator/event/ActivityLifecycleEvent`。应用级事件 DTO 位于 app 层 `orchestrator/event/`，engine 的 `event/` 包只提供通用 `EventBus` 与 `@Subscribe` 基础设施：
 
 ```java
 public final class LifecycleHooks extends XC_MethodHook {
@@ -319,7 +319,10 @@ RuleRecord (app模块)
 // applyRuleBatch 为同步匹配+应用：
 //   所有调用路径（onRulesChanged、onGlobalLayout、decorView.post）均已在主线程上
 
-void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComplete) {
+int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplete) {
+    ViewGroup decorView = getDecorView(activity);
+    int appliedCount = 0;
+
     // === 同步匹配 ===
     List<com.kaisar.xposed.godmode.engine.rule.MatchSpec> batchSpecs = ...;
     if (!batchSpecs.isEmpty()) {
@@ -337,9 +340,12 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
     // === 同步应用 ===
     for (MatchTask task : pending) {
-        applyRule(task.view, task.rule);
+        if (applyRule(task.view, task.rule)) {
+            appliedCount++;
+        }
     }
     if (onComplete != null) onComplete.run();  // 释放 mApplying
+    return appliedCount;
 }
 ```
 
@@ -353,11 +359,12 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 
 ### ModifyApplier
 
-使用 `WeakHashMap<View, Integer>` 防重复应用：
+使用 `WeakHashMap<View, AppliedState>` 记录已应用视图的完整原始状态，并用规则 spec hash 防止异步图片回调落到过期状态：
 
 - `apply()` 执行顺序：applyDimensions → applyAlpha → applyOffset → applyText → applyImage
+- 重复应用前先恢复旧状态，再捕获新的 `AppliedState`，避免修改规则叠加污染原始布局
 - 图片加载通过 `ImageLoader` 回调从 system_server 获取 `ParcelFileDescriptor`，使用 `SoftReference<Bitmap>` 做二级缓存
-- `revoke()` 时恢复 origWidth/origHeight/origAlpha/origText/origLeftMargin/origTopMargin
+- `revoke()` / `onViewRecycled()` 时恢复宽高、边距、alpha、文本与图片；异步图片加载会校验 View 仍 attached 且 spec hash 未变化
 
 全部 Applier 采用 DCL 单例懒加载。
 
@@ -379,15 +386,15 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
          viewRule.visibility = View.GONE
          ViewController.applyRule(view, viewRule)   // 立即隐藏目标视图
       4. onAnimationEnd:
-          BitmapUtils.drawRectMask(snapshot, viewRule.x, viewRule.y, viewRule.width, viewRule.height) // 在快照上绘制屏蔽标记
+         BitmapUtils.drawRectMask(snapshot, viewRule.x, viewRule.y, viewRule.width, viewRule.height) // 在快照上绘制屏蔽标记
          particleView.detachFromContainer()           // 移除粒子视图
          TaskExecutor.executeIo(() → {
-           RuleServiceClient.writeRule(packageName, viewRule, snapshot) // IPC 持久化
+           ruleEditor.writeRule(packageName, viewRule, snapshot) // 默认 RuleEditorClient 通过 IPC 持久化
            recycleNullableBitmap(snapshot)
          })
 ```
 
-完整 IPC 写路径：`RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository.handleWriteRule()` → `RuleCache.applyRule()` + `RuleStore.safePersist()` + `ObserverRegistry.notifyViewRuleChanged()`。
+完整 IPC 写路径：`IRuleEditor.writeRule()` → `RuleEditorClient` → `RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository.handleWrite(WriteMessage)` → 保存截图并复查 delete-all generation → `RuleCache.apply()` + `RuleStore.persistAsync(packageName, json, generation)` + `ObserverRegistry.notifyObserverRuleChanged()`。
 
 ## PreviewHandler 预览
 
@@ -427,9 +434,10 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
   │    ├─ XServiceManager.registerService("godmode", ...)│
   │    └─ XServiceManager.flushRegisteredServices()      │
   │      → RuleServiceServer                             │
-   │        ├─ RuleRepository (RuleCache + RuleStore)       │
-   │        ├─ ObserverRegistry                           │
-   │        └─ 
+  │        ├─ RuleRepository (RuleCache + RuleStore)     │
+  │        ├─ ObserverRegistry                           │
+  │        ├─ PermissionEnforcer                         │
+  │        └─ GodModeLog                                 │
   └──────────────────────────────────────────────────────┘
                      │
   ┌───────────────────────────────────────────┐
@@ -477,7 +485,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
   ┌───────────────────────────────────────────────────────┐
   │  RuleLifecycleManager.onRulesChanged()                │
  │  ├─ equals 去重                                        │
- │  ├─ 计算 diff (旧规则 removeAll 新规则)                  │
+ │  ├─ RuleDiff.compute() 计算差异                         │
  │  ├─ 撤销旧规则 (按 isModifyRule 分离)                    │
  │  ├─ 应用新规则 → ViewController.applyRuleBatch()        │
  │  └─ scheduleRuleReapplication (主线程合并排程)          │
@@ -492,7 +500,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
  │      ├─ RemoveApplier: α=0, clickable=false, GONE     │
  │      │   + SparseArray 缓存原始属性                     │
  │      └─ ModifyApplier: dims/alpha/offset/text/image   │
- │          + WeakHashMap 防重复                          │
+ │          + WeakHashMap< View, AppliedState >           │
  └───────────────────────────────────────────────────────┘
 
   Property 响应式链:
@@ -524,7 +532,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 | `AppInjector` | `inject/` | 目标应用注入编排（原 `injectIntoTargetApp()`） |
 | `HookRegistry` | `inject/` | 六大 Hook 统一注册（原 `registerHooks()`） |
 | `LifecycleHooks` | `inject/hooks/` | Activity 生命周期 Hook（onResume/onCreate/onPostResume/onDestroy → 发布 EventBus 事件） |
-| `RuleLifecycleManager` | `orchestrator/` | 规则生命周期管理器（@Subscribe 消费事件，应用/撤销规则） |
+| `RuleLifecycleManager` | `orchestrator/` | 规则生命周期管理器（@Subscribe 消费 app 层事件，应用/撤销规则） |
 | `DebugHooks` | `inject/hooks/` | 调试布局模式 |
 | `InteractionHooks` | `inject/hooks/` | 触摸事件 Hook + 音量键 Hook |
 | `TouchHook` | `inject/hooks/` | 触摸事件拦截 |
@@ -543,7 +551,7 @@ void applyRuleBatch(ViewGroup decorView, List<RuleRecord> rules, Runnable onComp
 |------|------|------|
 | Activity 引用持有 | `WeakHashMap<Activity, Listener>` + `WeakReference<Activity>` 双重弱引用 | Activity 销毁时自动回收，避免内存泄漏 |
 | 属性响应 | `AtomicReference` 引用比较 + 同步 Listener 快照 | 线程安全 set，避免 ConcurrentModificationException |
-| 规则差异计算 | `removeAll` + 分离撤销（revRemove/revModify） | 增量更新，只撤销实际变化的部分 |
+| 规则差异计算 | `RuleDiff.compute()` + 分离撤销（revRemove/revModify） | 增量更新，只撤销实际变化的部分 |
 | 布局重应用排程 | 主线程 `post` + Activity 级合并 | 应对 RecyclerView 动态内容，合并重复请求并尽快重应用 |
 | RecyclerView Hook | 全局单次惰性安装 | 运行时确认类存在，避免类加载失败 |
 | 模块资源注入 | `AssetManager.addAssetPath()` 反射 | 使目标应用能加载 GodModePro 的 UI 资源 |

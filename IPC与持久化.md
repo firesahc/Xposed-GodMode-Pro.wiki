@@ -29,7 +29,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │  │                                                                    │  │
  │  │  ┌──────────────────┐  ┌────────────────────────────────────────┐  │  │
  │  │  │PermissionEnforcer│  │            RuleRepository               │  │  │
- │  │  │(UID→包名校验)     │  │  (HandlerThread "work-thread")          │  │  │
+ │  │  │(UID→包名校验)     │  │  (HandlerThread "rule-repository")      │  │  │
  │  │  └──────────────────┘  │  ┌─────────────────┐ ┌────────────────┐  │  │  │
  │  │                        │  │   RuleCache     │ │   RuleStore    │  │  │  │
  │  │                        │  │  (内存缓存)       │ │  (原子写入)     │  │  │  │
@@ -56,7 +56,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 
 ## AIDL 接口设计
 
-### IGodModeManager (服务端接口，15 个方法)
+### IGodModeManager (服务端接口，16 个方法)
 
 ```aidl
 package com.kaisar.xposed.godmode;
@@ -100,6 +100,9 @@ interface IGodModeManager {
     // ── 工具栏配置 ──
     String getToolbarHiddenItems();
     void setToolbarHiddenItems(String items);
+
+    // ── 日志转发 ──
+    void log(int level, String packageName, long timestamp, String tag, String msg);
 }
 ```
 
@@ -137,13 +140,17 @@ interface IObserver {
 ```java
 public RuleServiceServer(Context context) {
     mLogger = Logger.getLogger("RuleServiceServer");
-    mContext = context;
     mPermissionEnforcer = new PermissionEnforcer(context);
-    mRuleRepository = new RuleRepository(mGson, ...,
-        items -> mToolbarHiddenItems = items);
+    mControlThread = new HandlerThread("control-handler");
+    mControlThread.start();
+    mControlHandler = new Handler(mControlThread.getLooper(), this::handleControlMessage);
+    mObserverRegistry = new ObserverRegistry(..., mControlHandler, MSG_CLEAN_OBSERVERS);
+    mRepository = new RuleRepository(mGson, Logger.getLogger("RuleRepository"),
+        mObserverRegistry);
     Logger.setWriter((level, tag, msg, timestamp) -> {
         GodModeLog.write(level, "system_server", tag, msg, timestamp);
     });  // system_server 启用日志写入统一文件 godmodepro.log
+    mRepository.loadAll(...);
     mStarted = true;
     mLogger.i("GMMService started, loading rules from /data/misc/godmode");
 }
@@ -153,28 +160,28 @@ public RuleServiceServer(Context context) {
 
 每个 AIDL 方法在入口处调用 `mPermissionEnforcer.enforcePermission()` 进行权限校验，然后：
 
-- **写操作** → 委托给 `mRuleRepository` 的 `RuleStore` 异步处理
-- **查询操作** → 直接从 `mRuleRepository` 的 `RuleCache` 读取缓存
+- **写操作** → 委托给 `mRepository`，在 `rule-repository` 线程内更新 `RuleCache` 并通过 `RuleStore` 异步落盘
+- **查询操作** → 直接从 `mRepository` 的 `RuleCache` 读取缓存
 
 ```
 ┌─ AIDL 方法入口
 │
 ├─ enforcePermission()  ← 权限校验（Binder 调用线程）
 │   └─ 通过 ──▶ 业务逻辑
-│   └─ 拒绝 ──▶ 抛 SecurityException
+│   └─ 拒绝 ──▶ 抛 RemoteException
 │
 ├─ 写操作 (writeRule / deleteRule 等)
-│   └─ mRuleRepository.handleXxx()  ← 异步到 work-thread
+│   └─ mRepository.handleXxx()  ← 异步到 rule-repository
 │
 └─ 查询操作 (getRules / getAllRules 等)
-    └─ mRuleRepository.getXxx()  ← 直接读缓存
+    └─ mRepository.getXxx()  ← 直接读缓存
 ```
 
 ---
 
 ## RuleRepository 规则仓库
 
-`RuleRepository` 是整个服务端的核心仓储，整合了内存缓存、磁盘持久化和观察者通知三大职责。通过 `HandlerThread("work-thread")` 实现单线程队列处理，保证所有磁盘 I/O 和通知串行化。内部包含 `RuleCache`（内存缓存）和 `RuleStore`（磁盘读写）两个内嵌组件。
+`RuleRepository` 是整个服务端的核心仓储，整合了内存缓存、磁盘持久化和观察者通知三大职责。通过 `HandlerThread("rule-repository")` 执行文件 I/O 和异步写入，配合 `RuleCache` 的读写锁保护同步读写。内部包含 `RuleCache`（内存缓存）和 `RuleStore`（磁盘读写）两个内嵌组件。
 
 ### RuleCache 内存缓存
 
@@ -182,7 +189,7 @@ public RuleServiceServer(Context context) {
 
 #### 规则替换合并策略
 
-当 `applyRule()` 找到已存在的规则时（`isSameViewAs()` 匹配），不再直接覆盖替换。如果新规则中 `alias` 为 null 而旧规则中存在，保留旧值的 `alias` 字段，防止因某些路径（如 AIDL 传输）未携带辅助字段导致数据丢失。
+当 `RuleCache.apply()` 找到已存在的规则时（`isSameViewAs()` 匹配），不再直接覆盖替换。如果新规则中 `alias` 为 null 而旧规则中存在，保留旧值的 `alias` 字段，防止因某些路径（如 AIDL 传输）未携带辅助字段导致数据丢失。
 
 #### 防御性拷贝
 
@@ -211,7 +218,7 @@ default boolean isSameViewAs(RuleFields other) {
 #### 原子写入流程
 
 ```
-doPersist(packageName, json)
+persistNow(packageName, json)
   │
   ├─ 确保目录 /data/misc/godmode/{package}/ 存在
   ├─ 写入临时文件 {package}.rule.tmp
@@ -225,16 +232,17 @@ doPersist(packageName, json)
 当大量规则变更在短时间内触发时，只有最后一次变更会被持久化：
 
 ```
-safePersist(packageName, json)
+persistAsync(packageName, json, generation)
   │
   ├─ synchronized (mPendingWrites):
-  │   ├─ 如果已存在待写入队列 → 更新 JSON，调度防抖消息
-  │   └─ 否则 → 加入队列，直接执行 doPersist()
+  │   ├─ 如果 package 已被更高 generation 的 delete-all 覆盖 → 跳过
+  │   └─ 保存 PendingWrite(json, generation)
   │
-  └─ scheduleDebouncedWrite():
-      ├─ mHandle.removeMessages(MSG_DEBOUNCE_WRITE, packageName)
-      └─ mHandle.sendMessageDelayed(..., 300ms)
+  ├─ mHandle.removeMessages(MSG_DEBOUNCE_WRITE, packageName)
+  └─ mHandle.sendMessageDelayed(..., 300ms)
 ```
+
+`RuleCache` 为每次写入/删除分配单调递增的 `generation`。`deleteRules(packageName)` 会立即调用 `RuleStore.cancelPendingWrite(packageName, generation)` 登记删除代际并移除防抖写入；旧的 snapshot 写入即使已经进入工作线程，也会在保存图片后再次检查 generation，若已被 delete-all 覆盖则删除刚生成的图片并放弃写回缓存。
 
 #### HARDWARE 到 ARGB_8888 转换
 
@@ -280,20 +288,23 @@ boolean isValidImagePath(String filePath) {
 ### 规则写入流程
 
 ```
-handleWriteRule(packageName, viewRule, snapshotBitmap)
+handleWrite(WriteMessage)
   │
   ├─ 1. 查询缓存中旧 imagePath（只读）
-  ├─ 2. 删除旧图片文件
-  ├─ 3. I/O: 保存新 Bitmap 为 .webp ← 失败则 return（缓存未修改，无需回滚）
-  ├─ 4. 成功 → 更新缓存（applyRule，含新 imagePath）
-  ├─ 5. 通知观察者 + safePersist() 持久化 JSON
-  └─ 6. scheduleOrphanCleanup() 调度孤儿清理
+  ├─ 2. I/O: 保存新 Bitmap 为 .webp ← 失败则 return（缓存未修改，无需回滚）
+  ├─ 3. 再次检查 delete-all generation，过期则删除新图并 return
+  ├─ 4. 成功 → 更新缓存（apply，含新 imagePath，沿用同一 generation）
+  ├─ 5. 通知观察者 + persistAsync() 持久化 JSON
+  ├─ 6. 删除旧图片文件
+  └─ 7. scheduleOrphanCleanup() 调度孤儿清理
 ```
 
 **设计要点**：
 
 - I/O（saveBitmap）先于缓存更新。如果 saveBitmap 失败，缓存未被修改，无需回滚
-- 所有文件 I/O 和 IPC 通知在 work-thread 上执行，不阻塞 AIDL Binder 线程
+- snapshot 分支先保存图片再更新缓存；delete-all 分支用 generation 阻断 stale write，避免旧写入在删除后把规则加回缓存
+- 规则删除以缓存中实际移除的 RuleRecord 为准，同时清理 `imagePath` 和 `modImagePath`
+- 文件 I/O 在 `rule-repository` 线程上执行，不阻塞 AIDL Binder 线程
 - 旧链式消息架构已合并为单 handler 执行，消除了异步链断裂风险
 
 ---
@@ -376,7 +387,7 @@ cleanDeadObservers()  [每 60 秒执行]
 
 Client 端的服务代理，采用 DCL 懒加载 + `ensureService()` 按需重连机制。
 
-### 新架构：懒加载 + 自动重连 + 短退避重试（自 `e8e72a6`）
+### 新架构：懒加载 + 自动重连 + 线程感知短退避重试
 
 ```
 getDefault()  [DCL 双检锁单例]
@@ -386,7 +397,7 @@ getDefault()  [DCL 双检锁单例]
             ├─ 快速路径: mBinder != null && isBinderAlive() → 直接返回
             │
             └─ 慢速路径: 同步块内重新获取:
-                 ├─ connectWithRetry()  ← 短退避重试（最多 3 次）
+                 ├─ connectWithRetry()  ← 后台短退避重试；主线程只快速探测 1 次
                  │   ├─ XServiceManager.pingBridge()  ← 探测桥接存活
                  │   ├─ XServiceManager.getService("godmode")
                  │   └─ 失败 → sleep 80ms/160ms → 重试
@@ -402,7 +413,7 @@ getDefault()  [DCL 双检锁单例]
 |--------|--------|
 | 构造函数内一次性获取 Service | `ensureService()` 每次调用前检查 Binder 存活状态 |
 | 服务死亡后永久不可用 | `linkToDeath` 监听死亡，自动标记 `mBinder=null`，下次调用自动重连 |
-| 直接调用 `getService` 无重试 | `connectWithRetry()` 短退避重试（80ms/160ms），先 ping 探测桥接 |
+| 直接调用 `getService` 无重试 | `connectWithRetry()` 后台短退避重试（80ms/160ms），主线程只探测一次避免 UI 卡顿 |
 | 失败时无用户可读信息 | `getLastError()` + `buildBridgeError()` 提供精确失败原因 |
 | `IGodModeManager.Default` 内联创建 | 静态常量 `FALLBACK` 复用，避免临时对象 |
 | 无 `logError` 死亡检测 | `DeadObjectException` 或 `pingBinder()` 失败时调用 `markServiceDead()` |
@@ -419,7 +430,7 @@ private IGodModeManager ensureService() {
     synchronized (this) {
         if (mBinder != null && mBinder.isBinderAlive()) return mGMM;
 
-        // 自 e8e72a6：connectWithRetry 取代直接 getService
+        // connectWithRetry 取代直接 getService
         IBinder service = connectWithRetry();
         if (service == null) {
             mBinder = null; mGMM = null;
@@ -445,13 +456,14 @@ private IGodModeManager ensureService() {
 }
 ```
 
-### 连接重试机制（自 `e8e72a6`）
+### 连接重试机制
 
-`connectWithRetry()` 在获取服务前先探测桥接并短退避重试：
+`connectWithRetry()` 在获取服务前先探测桥接。后台线程最多 3 次，主线程只执行 1 次快速探测，避免 `Thread.sleep(80/160ms)` 阻塞 UI：
 
 ```java
 private IBinder connectWithRetry() {
-    for (int i = 0; i < 3; i++) {
+    int retryCount = isMainThread() ? 1 : CONNECT_RETRY_COUNT;
+    for (int i = 0; i < retryCount; i++) {
         if (!XServiceManager.pingBridge()) {
             mLastError = buildBridgeError();
         } else {
@@ -467,11 +479,11 @@ private IBinder connectWithRetry() {
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| 最大重试次数 | 3 | 前两次失败后分别等待 80ms / 160ms |
+| 最大重试次数 | 后台 3 次 / 主线程 1 次 | 后台前两次失败后分别等待 80ms / 160ms，主线程不等待 |
 | ping 前置探测 | `pingBridge()` | 在 `getService` 前先确认桥接存活 |
 | 失败处理 | `buildBridgeError()` | 每次失败记录诊断信息 |
 
-### 桥接错误诊断（自 `e8e72a6`）
+### 桥接错误诊断
 
 `buildBridgeError()` 根据 `XServiceManager.pingBridge()`、`getRemoteBridgeStatus()` 和 `getLastError()` 的返回信息生成人类可读的错误原因：
 
@@ -486,7 +498,7 @@ private IBinder connectWithRetry() {
 | godmode 未注册 | "XServiceManager 桥接已连接，但 godmode 服务未注册。" |
 | 兜底 | "XServiceManager 桥接不可用，可能是模块未在 android 作用域启用或 system_server 尚未完成注入。" |
 
-### getLastError()（自 `e8e72a6`）
+### getLastError()
 
 暴露最近一次失败原因给 UI 层，用于在"未启用模块"弹窗中显示精确的诊断信息：
 
@@ -504,8 +516,6 @@ public String getLastError() {
 
 ### logError 增强
 
-### logError 增强（自 `e8e72a6`）
-
 ```java
 private void logError(String method, RemoteException e) {
     if (e instanceof DeadObjectException
@@ -513,7 +523,7 @@ private void logError(String method, RemoteException e) {
         markServiceDead();
     }
     mLastError = "RuleServiceClient#" + method + " 调用失败: " + e.getMessage();
-    Logger.e(TAG, "RuleServiceClient#" + method + " failed: " + e.getMessage());
+    Logger.logcatE(TAG, "RuleServiceClient#" + method + " failed: " + e.getMessage());
 }
 ```
 
@@ -549,10 +559,12 @@ protected void onCleared() {
 
 ```java
 boolean checkPermission(String permPackage) {
+    return containsPackage(getCallingPackages(), permPackage);
+}
+
+String[] getCallingPackages() {
     int callingUid = Binder.getCallingUid();              // 获取调用方 UID
-    String[] packagesForUid = mContext.getPackageManager() // UID → 包名映射
-            .getPackagesForUid(callingUid);
-    return packagesForUid != null && Arrays.asList(packagesForUid).contains(permPackage);
+    return mContext.getPackageManager().getPackagesForUid(callingUid);
 }
 ```
 
@@ -564,7 +576,8 @@ boolean checkPermission(String permPackage) {
 |------|------|------|----------|
 | 单包名 | `enforcePermission(String message)` | 管理员操作 | 仅允许 GodModePro 自身包名 (`com.viewblocker.jrsen`) |
 | 多包名 | `enforcePermission(String[] permPackages, String message)` | 应用规则操作 | 允许目标 App 或 GodModePro 自身 |
-| 无校验 | 无 `enforcePermission` 调用 | 工具栏偏好 | 允许任意进程读写，工具栏偏好不含敏感数据 |
+| 条件读 | `getToolbarHiddenItems()` | 工具栏偏好读取 | GodModePro 自身，或调用 UID 下任一包已注册观察者 |
+| 单包名写 | `setToolbarHiddenItems()` | 工具栏偏好写入 | 仅允许 GodModePro 自身 |
 
 ---
 
@@ -708,14 +721,45 @@ DEGRADED ← (anyDegraded 且 state != INIT，可从 LOADING/READY 进入)
 
 ```
 RuleServiceServer 构造时:
-  └─ RuleRepository 构造 → sendEmptyMessage(LOAD_RULES)
-       └─ RuleStore.loadRuleData()
+  └─ RuleRepository.loadAll()
+       └─ RuleStore.loadAllRules()
             ├─ 扫描 /data/misc/godmode/ 目录
             ├─ 读取每个子目录下的 .rule 文件
             ├─ Gson 反序列化为 ActRules
             ├─ 清理空规则列表和空目录
             └─ 放入 RuleCache 缓存
 ```
+
+---
+
+## 备份与恢复
+
+`RuleBackupManager` 位于 `backup/` 包，负责把规则 manifest、主截图和修改图片打包为 `.gzip`，或从备份中恢复并通过 IPC 写回 system_server。
+
+### 备份流程
+
+```
+backupRules(toUri, packageName, rules)
+  ├─ 为每条规则 clone 一份副本
+  ├─ 通过 RuleServiceClient.openImageFileDescriptor() 读取 imagePath
+  ├─ 修改图 modImagePath 与主图不同则额外复制为 mod_*.webp
+  ├─ manifest.json 中只保留备份包内的相对文件名
+  └─ ZipUtils.compress() 输出到用户选择的 Uri
+```
+
+### 恢复流程
+
+```
+restoreRules(fromUri)
+  ├─ ZipUtils.uncompress() 解压到 app cache/restore
+  │    └─ 对每个 ZipEntry 做 canonical path 校验，防 Zip Slip
+  ├─ 读取 manifest.json 并逐条反序列化 RuleRecord
+  ├─ resolveRestoredFile() 再次校验 imagePath / modImagePath 位于恢复目录内
+  ├─ modImagePath 存在时先 saveImageFile()，把新路径写回规则
+  └─ writeRule(packageName, rule, snapshot) 一次写入完整规则
+```
+
+主图不再由恢复流程单独调用 `saveImageFile()`，而是交给 `writeRule(snapshot)` 在服务端保存，避免同一张主图被保存两次并留下孤儿文件。修改图需要先保存并写回 `modImagePath`，随后与主图路径一起进入同一次 `writeRule()`，避免异步写入导致规则短暂缺少修改图。
 
 ---
 
@@ -734,14 +778,12 @@ cleanAllOrphanImages():
 ### 防重复调度
 
 ```java
-// mOrphanCleanPending 布尔标记防止重复调度
-if (!mOrphanCleanPending) {
-    mOrphanCleanPending = true;
-    mHandle.sendEmptyMessageDelayed(CLEAN_ORPHANS, 120_000);
+if (!mHandle.hasMessages(MSG_CLEAN_ORPHANS)) {
+    mHandle.sendEmptyMessageDelayed(MSG_CLEAN_ORPHANS, 120_000);
 }
 ```
 
-每次规则变更后延迟 2 分钟触发，清理完成后重置标记。
+每次规则变更后延迟 2 分钟触发，`Handler` 消息队列保证同一时间只有一个清理任务待执行。
 
 ---
 
@@ -756,10 +798,11 @@ if (!mOrphanCleanPending) {
 | `PermissionEnforcer` | UID 校验 | control |
 | `ServiceObserver` | 主线程桥接 | ipc |
 | `SharedViewModel` | IPC 观察者注册/注销 + 规则数据驱动 UI | app |
-| `IGodModeManager` | AIDL 服务接口 (15 方法) | app/aidl |
+| `IGodModeManager` | AIDL 服务接口 (16 方法，含日志转发 `log(...)`) | app/aidl |
 | `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
 | `XServiceManager` | 系统服务注入框架 | libxservicemanager |
 | `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |
 | `Logger` | 日志工具类 | engine |
 | `ModuleLifecycle` | 模块状态机，管理启动/运行/终止状态 | control |
 | `RuleManager` | Binder 主通道，规则运行时访问入口 | orchestrator |
+| `RuleBackupManager` | 规则 ZIP 备份/恢复，校验恢复图片路径并通过 IPC 写回规则 | backup |

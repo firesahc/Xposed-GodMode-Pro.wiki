@@ -8,8 +8,8 @@
 |--------|------|------|
 | `Activity` | `onCreate(Bundle)` | 注入模块资源、显示编辑面板 |
 | `Activity` | `onResume()` | 记录当前 Activity 引用 |
-| `Activity` | `onPostResume()` | 注册布局变化监听、应用规则 |
-| `Activity` | `onDestroy()` | 清理监听器 |
+| `Activity` | `onPostResume()` | `LifecycleHooks` 发布 Activity RESUME 事件，`RuleLifecycleManager` 消费后注册布局监听并应用规则 |
+| `Activity` | `onDestroy()` | `LifecycleHooks` 发布 Activity DESTROY 事件，`RuleLifecycleManager` 消费后清理监听器和 Activity 级缓存 |
 | `Activity` | `dispatchKeyEvent(KeyEvent)` | 音量键控制编辑面板 |
 | `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（选择、拖拽移除/修改） |
 | `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
@@ -39,10 +39,11 @@ ModuleBootstrap.handleLoadPackage(lpparam)  [inject]
        ├─ hookActivityOnResume() — 记录当前 Activity
        ├─ hookActivityOnCreate() — 注入资源 + 显示面板
        ├─ HookRegistry.registerAll()  [inject/hooks]
-       │    ├─ LifecycleHooks (Activity 生命周期 + 规则应用)
-│    ├─ DebugHooks (调试布局边界)
-│    ├─ TouchHook (触摸事件拦截)
-│    └─ KeyHook (音量键事件)
+       │    ├─ LifecycleHooks (发布 Activity 生命周期事件)
+       │    ├─ DebugHooks (调试布局边界)
+       │    ├─ TouchHook (触摸事件拦截)
+       │    └─ KeyHook (音量键事件)
+       ├─ EventBus.register(RuleLifecycleManager)
        └─ registerObserver() — 注册 IPC 观察者
 ```
 
@@ -52,7 +53,7 @@ ModuleBootstrap.handleLoadPackage(lpparam)  [inject]
 |------|--------|------|
 | **ActivityResumeHook** | `Activity.onResume` | 记录当前 Activity |
 | **ActivityCreateHook** | `Activity.onCreate` | 注入模块资源 + 编辑面板 |
-| **LifecycleHooks** | `onPostResume` / `onDestroy` | Activity 生命周期事件发布到 EventBus |
+| **LifecycleHooks** | `onPostResume` / `onDestroy` | Activity 生命周期事件发布到 EventBus；规则应用由 `RuleLifecycleManager` 消费事件完成 |
 | **DebugHooks** | `SystemProperties.get` / `DisplayProperties.debug_layout` | 调试布局模式，显示视图边界 |
 | **TouchHook** | `View.dispatchTouchEvent` | 触摸事件拦截，转发到编辑器交互系统 |
 | **KeyHook** | `Activity.dispatchKeyEvent` | 音量键控制编辑面板和节点导航 |

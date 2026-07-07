@@ -124,6 +124,7 @@ onCreatePreferences() [主线程]
 | **UID 校验** | `PermissionEnforcer` 校验 IPC 调用方身份，`Binder.getCallingUid()` 不可伪造 |
 | **进程隔离** | 非 system_server 进程无法注册系统服务 |
 | **路径限制** | `getCanonicalPath()` 精确验证图片文件必须等于 `/data/misc/godmode/` 或位于其子路径下，防止前缀路径绕过 |
+| **备份恢复路径校验** | `ZipUtils.uncompress()` 解压时防 Zip Slip，`RuleBackupManager.resolveRestoredFile()` 恢复时再次校验图片必须位于临时恢复目录内 |
 | **文件大小限制** | 图片文件不超过 5MB |
 | **应用阻断** | `BlockListChecker` 自动跳过系统界面、桌面、输入法等关键应用 |
 | **资源包 ID 冲突** | 拒绝目标应用使用 `0x7f` 冲突包 ID（GodModePro 使用 `0x95`） |
@@ -167,17 +168,19 @@ versionName: 6.8.0
 Xposed-GodModePro/
 ├── app/                   # Xposed 模块主工程（AIDL + 注入 + IPC + 编辑器UI）
 │   └── com.kaisar.xposed.godmode/
-│       ├── control/       # 控制层：编辑模式控制、崩溃处理
-│       ├── data/          # 数据持久层：备份恢复、规则数据管理
-│       ├── editor/        # 编辑器交互系统：面板、手势、遮罩、动画
+│       ├── backup/        # 规则备份/恢复
+│       ├── control/       # system_server 控制层：AIDL 服务端、权限、日志、观察者、规则仓库
+│       ├── editor/        # 编辑器交互系统：面板、手势、遮罩、动画、规则工厂、保存器
 │       ├── inject/        # Xposed 注入层：入口、Hook、生命周期
 │       ├── ipc/           # IPC 通信层：AIDL 客户端/服务端、观察者
-│       ├── orchestrator/  # 编排层：规则生命周期协调、视图分发
+│       ├── orchestrator/  # 编排层：规则生命周期协调、视图分发、应用级事件 DTO
 │       ├── ui/            # 表现层：设置界面、导航、规则列表
 │       └── util/          # 通用工具
-├── engine/                # 规则引擎库（匹配器 + 执行器 + 事件总线 + 工具）
+├── engine/                # 规则引擎库（规则契约/映射 + 匹配器 + 执行器 + EventBus 基础设施 + 工具）
 └── libxservicemanager/    # 系统服务注入框架（clipboard 私有事务桥）
 ```
+
+> `editor/rule/` 存放 `RuleRecordFactory` 与 `ViewSnapshot`，`editor/save/` 存放 `ModificationSaver`，`editor/IRuleEditor` + `RuleEditorClient` 作为编辑器到 Binder IPC 的适配层；`orchestrator/event/` 存放 `ActivityLifecycleEvent`、`RulesChangedEvent` 等 app 层事件 DTO。engine 的 `event/` 只保留通用 EventBus 与 `@Subscribe`。
 
 构建命令：
 
@@ -327,8 +330,10 @@ logcat -s ModuleBootstrap:D | grep "injection complete"
 | 操作 | 位置 | 说明 |
 |------|------|------|
 | **备份** | 规则列表页 → 菜单 → 备份规则 | 生成 `.gzip` 文件，包含截图和修改图片 |
-| **恢复** | 设置页 → 恢复规则 | 选择 `.gzip` 文件，恢复后立即生效 |
+| **恢复** | 设置页 → 恢复规则 | 选择 `.gzip` 文件；先校验并保存修改图，再通过 `writeRule(rule, snapshot)` 一次写入完整规则 |
 | **批量导出** | 设置 → 保存所有规则 | 一键导出所有应用的规则 |
+
+恢复流程会对 ZIP 条目和 manifest 中的图片名做两层 canonical path 校验。主图交给服务端 `writeRule()` 保存，避免重复保存孤儿文件；修改图先通过 `saveImageFile()` 入库，再把新路径组装回同一条规则，避免主图与修改图异步写入顺序不一致。
 
 ---
 
@@ -344,7 +349,7 @@ logcat -s ModuleBootstrap:D | grep "injection complete"
 Logger.d/w/e(TAG, msg)            类名 ✅               ✅
 mLogger.d/w/e(msg)                 实例名 ✅             ✅
 XServiceManager → sLog.x(TAG, msg) XServiceManager ✅   ✅ (通过 LogDelegate)
-Logger.java 自身 (5 条内部 Log.w()) GodModePro           ❌ (防递归)
+Logger.logcat* / 内部错误            GodModePro/类名      ❌ (防递归)
 ```
 
 ### 日志过滤
@@ -378,10 +383,10 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 日志流程:
   目标 App 进程:
     Logger.d/i/w/e(TAG, msg)
-      → Logger.dispatch(level, tag, msg)        // 通过单线程 Executor 异步派发
+      → Logger.dispatch(level, tag, msg)        // 通过 ThreadPools.IO 异步派发
         → Writer                                  // Logger.setWriter() 注入
           → RuleServiceClient.forwardLog()        // IPC Binder → system_server
-            → RuleServiceServer.forwardLog()
+            → RuleServiceServer.log()
               → GodModeLog.write()               // 写入统一文件
 
   system_server 进程:
@@ -400,8 +405,8 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | 进程 | 写入方式 | 路径 |
 |------|----------|------|
 | system_server | `GodModeLog.write()` 同进程直写 | `/data/misc/godmode/godmodepro.log` |
-| 目标 App 进程 | IPC `forwardLog()` → system_server → `GodModeLog.write()` | 同上 |
-| GodModePro UI | IPC `forwardLog()` → system_server → `GodModeLog.write()` | 同上 |
+| 目标 App 进程 | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeLog.write()` | 同上 |
+| GodModePro UI | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeLog.write()` | 同上 |
 
 **目录与权限:** 首次写入时自动创建 `/data/misc/godmode/`：
 - 目录设为 owner 可读 + 世界可写/可执行（跨 UID 共享目录创建文件需要）
@@ -424,7 +429,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 |-----|--------|
 | `GodModePro` | Logger.java 内部（仅基础设施日志，约 5 条） |
 | `XServiceManager` | XServiceManager 直调 |
-| `RuleBackupManager` | 规则备份/恢复 |
+| `RuleBackupManager` | 规则备份/恢复（`backup/`） |
 | `BlockHandler` | 屏蔽操作 |
 | `BlockListChecker` | 禁用列表检查 |
 | `Clipboard` | 剪贴板工具 |
@@ -433,7 +438,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `EditModeController` | 编辑模式控制 |
 | `EditorOrchestrator` | 编辑器编排 |
 | `EventBus` | 事件总线 |
-| `FileUtils` | 文件工具 |
+| `FileUtils` | 文件工具（`app/util/`） |
 | `ModuleBootstrap` | Xposed 主入口 |
 | `LifecycleHooks` | Activity 生命周期 Hook（发布事件） |
 | `RuleLifecycleManager` | 规则生命周期管理器（消费事件） |
@@ -445,7 +450,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `RemoveGestureHandler` | 移除拖拽手势 |
 | `RuleRepository` | 规则仓库（RuleCache + RuleStore） |
 | `RuleRecordDetailsFragment` | 规则详情页 |
-| `RuleRecordFactory` | 规则工厂 |
+| `RuleRecordFactory` | 规则工厂（`editor/rule/`） |
 | `RuleRecordListFragment` | 规则列表页 |
 | `RuleServiceClient` | IPC 客户端桥接 |
 | `RuleServiceServer` | AIDL 服务端 |
@@ -454,4 +459,4 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `ToolbarPrefsManager` | 工具栏偏好 |
 | `ViewController` | 视图分发器 |
 | `ViewCompat` | View 兼容工具 |
-| `RuleRepository` | 规则仓库 |
+| `ViewSnapshot` | 修改规则原始状态快照（`editor/rule/`） |
