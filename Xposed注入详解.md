@@ -73,8 +73,8 @@ ModuleBootstrap.handleLoadPackage(lpparam)
 当加载的包名为 `"android"` 时，说明当前进程是 `system_server`。首先检查 `isFirstApplication` 标志：如果为 `false`（LSPosed 可能跳过初始化），输出明确警告日志区分"未激活"与"初始化被跳过"两种场景。仅当 `isFirstApplication == true` 时才执行注入：
 
 1. **设置日志委托**：`XServiceManager.setLogDelegate()` 将 XServiceManager 的日志桥接到 `Logger` 系统，同时写入 logcat 和 `godmodepro.log`
-2. **安装 clipboard 私有事务桥**：`XServiceManager.initForSystemServer()` 在 `system_server` 中 Hook `IClipboard.Stub.onTransact()`，仅处理 XServiceManager 私有事务码（`TRANSACTION_ping` / `TRANSACTION_getService` / `TRANSACTION_getStatus`），普通剪贴板事务继续交给系统原始实现。**自 `e8e72a6` 起返回 `boolean`**，若桥接安装失败（如 `system_server` 中找不到目标类或 Hook 失败），通过 `Logger.e` 输出 `XServiceManager.getLastError()` 到日志，便于排查模块未生效原因
-3. **注册延迟服务**：`XServiceManager.registerService("godmode", RuleServiceServer::new)` 向 XServiceManager 注册 GodMode 服务工厂，存入 `SERVICE_FETCHERS` 延迟注册表
+2. **安装 clipboard 私有事务桥**：`XServiceManager.initForSystemServer()` 在 `system_server` 中 Hook `IClipboard.Stub.onTransact()`，仅处理 XServiceManager 私有事务码（`TRANSACTION_ping` / `TRANSACTION_getService` / `TRANSACTION_getStatus`），普通剪贴板事务继续交给系统原始实现。**返回 `boolean`**，若桥接安装失败（如 `system_server` 中找不到目标类或 Hook 失败），通过 `Logger.e` 输出 `XServiceManager.getLastError()` 到日志，便于排查模块未生效原因
+3. **注册延迟服务**：`XServiceManager.registerService("godmode", RuleServiceServer::new)` 向 XServiceManager 注册 GodModePro 服务工厂，存入 `SERVICE_FETCHERS` 延迟注册表
 4. **主动触发创建**：`XServiceManager.flushRegisteredServices()` 立即获取系统 `Context` 并调用 `initializeRegisteredServices()` 创建所有延迟服务。解决旧方案中 clipboard 已注册导致延迟服务永不创建的竞态问题
 5. `RuleServiceServer` 在 SystemServer 进程中运行，负责规则持久化、观察者管理和编辑模式状态管理
 
@@ -301,12 +301,12 @@ ModuleBootstrap.notifyEditModeChanged(true)
 ```
 RuleRecord (app模块)
   → RuleMapper.toEngine(rule)           // 编译期安全的字段拷贝
-    → RuleMatchSpec (engine DTO, 40个字段)
+    → RuleMatchSpec (engine DTO, 41个字段)
       → getMatchSpec() → MatchSpec      // 给 IMatcher 使用
       → getActionSpec() → ActionSpec    // 给 RuleApplier 使用
 ```
 
-`RuleMapper.toEngine()` 将 `RuleFields` 接口的 40 个 getter 逐个拷贝到 `RuleMatchSpec`。编译期安全意味着新增字段时，若 `RuleMapper.copyTo()` 未更新，会导致编译器报错。
+`RuleMapper.toEngine()` 将 `RuleFields` 接口的 41 个 getter 逐个拷贝到 `RuleMatchSpec`。编译期安全意味着新增字段时，若 `RuleMapper.copyTo()` 未更新，会导致编译器报错。
 
 `RuleMatchSpec` 内部分离为两个职责规格：
 
@@ -394,7 +394,7 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
          })
 ```
 
-完整 IPC 写路径：`IRuleEditor.writeRule()` → `RuleEditorClient` → `RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository.handleWrite(WriteMessage)` → 保存截图并复查 delete-all generation → `RuleCache.apply()` + `RuleStore.persistAsync(packageName, json, generation)` + `ObserverRegistry.notifyObserverRuleChanged()`。
+完整 IPC 写路径：`IRuleEditor.writeRule()` → `RuleEditorClient` → `RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository` → 保存截图并更新 `RuleCache` + `RuleStore` → `ObserverRegistry` 通知观察者。
 
 ## PreviewHandler 预览
 
@@ -431,13 +431,13 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
   │    ├─ XServiceManager.setLogDelegate()               │
   │    ├─ XServiceManager.initForSystemServer()          │
   │    │  └─ installClipboardTransactionHook()           │
-  │    ├─ XServiceManager.registerService("godmode", ...)│
+│   ├─ XServiceManager.registerService("godmode", ...)│
   │    └─ XServiceManager.flushRegisteredServices()      │
   │      → RuleServiceServer                             │
-  │        ├─ RuleRepository (RuleCache + RuleStore)     │
+  │        ├─ RuleRepository (RuleCache + RuleStore)         │
   │        ├─ ObserverRegistry                           │
   │        ├─ PermissionEnforcer                         │
-  │        └─ GodModeLog                                 │
+  │        └─ GodModeProLog                             │
   └──────────────────────────────────────────────────────┘
                      │
   ┌───────────────────────────────────────────┐

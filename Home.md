@@ -28,8 +28,8 @@
 | 页面 | 说明 |
 |------|------|
 | [规则引擎](规则引擎) | 规则模型 (RuleFields/MatchSpec/ActionSpec)、匹配系统 (CompositeMatcher)、执行系统 (RemoveApplier/ModifyApplier)、事件总线基础设施 (EventBus/@Subscribe) |
-| [引擎工具类](引擎工具类) | Logger、TextMatcher、ThreadPools、GmConstants，以及 app 层 FileUtils/ZipUtils 等工具边界 |
-| [编辑器交互系统](编辑器交互系统) | 触摸事件三关过滤、长按三阶段、移除/修改拖拽流程、NodeSelectorPanel、PropertyEditorPanel、粒子动画 |
+| [引擎工具类](引擎工具类) | Logger、TextMatcher、ThreadPools、GmConstants 四个工具，以及 app 层 FileUtils/ZipUtils 等工具边界 |
+| [编辑器交互系统](编辑器交互系统) | 触摸事件过滤、工具栏屏蔽、统一属性修改事务、NodeSelectorPanel、PropertyEditorPanel、粒子动画 |
 
 ---
 

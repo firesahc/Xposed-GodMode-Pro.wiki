@@ -2,7 +2,7 @@
 
 ## 概述
 
-XServiceManager 是 GodModePro 在 `system_server` 中暴露常驻 Binder 服务的基础设施。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名，而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
+XServiceManager 是 GodModePro 在 `system_server` 中暴露常驻 Binder 服务的基础设施。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
 
 当前实现的关键点：
 

@@ -9,7 +9,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 │                        目标 App 进程 (Client)                             │
 │                                                                          │
 │  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐     │
-│  │ ViewController│   │  RuleServiceClient   │   │IGodModeManager   │     │
+│  │ ViewController│   │  RuleServiceClient   │   │ IGodModeManager  │     │
 │  │ (UI 编辑)      │──▶│  (DCL 单例) [ipc]   │──▶│ (Stub.asInterface)│    │
 │  └───────┬───────┘   └──────────────────────┘   └─────────┬────────┘     │
 │          │                    ▲                           │              │
@@ -31,7 +31,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
  │  │  │PermissionEnforcer│  │            RuleRepository               │  │  │
  │  │  │(UID→包名校验)     │  │  (HandlerThread "rule-repository")      │  │  │
  │  │  └──────────────────┘  │  ┌─────────────────┐ ┌────────────────┐  │  │  │
- │  │                        │  │   RuleCache     │ │   RuleStore    │  │  │  │
+│  │  │  │   RuleCache     │ │ RuleStore     │  │  │  │
  │  │                        │  │  (内存缓存)       │ │  (原子写入)     │  │  │  │
  │  │                        │  ├─────────────────┤ └────────────────┘  │  │  │
  │  │                        │  │ObserverRegistry │                      │  │  │
@@ -56,7 +56,7 @@ GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目�
 
 ## AIDL 接口设计
 
-### IGodModeManager (服务端接口，16 个方法)
+### IGodModeManager (服务端接口)
 
 ```aidl
 package com.kaisar.xposed.godmode;
@@ -148,7 +148,7 @@ public RuleServiceServer(Context context) {
     mRepository = new RuleRepository(mGson, Logger.getLogger("RuleRepository"),
         mObserverRegistry);
     Logger.setWriter((level, tag, msg, timestamp) -> {
-        GodModeLog.write(level, "system_server", tag, msg, timestamp);
+        GodModeProLog.write(level, "system_server", tag, msg, timestamp);
     });  // system_server 启用日志写入统一文件 godmodepro.log
     mRepository.loadAll(...);
     mStarted = true;
@@ -160,7 +160,7 @@ public RuleServiceServer(Context context) {
 
 每个 AIDL 方法在入口处调用 `mPermissionEnforcer.enforcePermission()` 进行权限校验，然后：
 
-- **写操作** → 委托给 `mRepository`，在 `rule-repository` 线程内更新 `RuleCache` 并通过 `RuleStore` 异步落盘
+- **写操作** → 委托给 `mRepository`，在 `rule-repository` 线程内更新 `RuleCache` 并通过 `RuleStore` 落盘
 - **查询操作** → 直接从 `mRepository` 的 `RuleCache` 读取缓存
 
 ```
@@ -181,7 +181,7 @@ public RuleServiceServer(Context context) {
 
 ## RuleRepository 规则仓库
 
-`RuleRepository` 是整个服务端的核心仓储，整合了内存缓存、磁盘持久化和观察者通知三大职责。通过 `HandlerThread("rule-repository")` 执行文件 I/O 和异步写入，配合 `RuleCache` 的读写锁保护同步读写。内部包含 `RuleCache`（内存缓存）和 `RuleStore`（磁盘读写）两个内嵌组件。
+`RuleRepository` 是整个服务端的核心仓储，整合了内存缓存、磁盘持久化和观察者通知三大职责。通过 `HandlerThread("rule-repository")` 执行文件 I/O 和异步写入，配合 `RuleCache` 的读写锁保护同步读写。内部包含 `RuleCache`（内存缓存）和 `RuleStore`（磁盘读写）两个组件。
 
 ### RuleCache 内存缓存
 
@@ -235,14 +235,13 @@ persistNow(packageName, json)
 persistAsync(packageName, json, generation)
   │
   ├─ synchronized (mPendingWrites):
-  │   ├─ 如果 package 已被更高 generation 的 delete-all 覆盖 → 跳过
-  │   └─ 保存 PendingWrite(json, generation)
+  │   └─ 保存待写入任务
   │
   ├─ mHandle.removeMessages(MSG_DEBOUNCE_WRITE, packageName)
   └─ mHandle.sendMessageDelayed(..., 300ms)
 ```
 
-`RuleCache` 为每次写入/删除分配单调递增的 `generation`。`deleteRules(packageName)` 会立即调用 `RuleStore.cancelPendingWrite(packageName, generation)` 登记删除代际并移除防抖写入；旧的 snapshot 写入即使已经进入工作线程，也会在保存图片后再次检查 generation，若已被 delete-all 覆盖则删除刚生成的图片并放弃写回缓存。
+`RuleCache` 为每次写入/删除分配单调递增的 `generation`。`deleteRules(packageName)` 会立即标记删除代际；旧的 snapshot 写入即使已经进入工作线程，也会在保存图片后再次检查 generation，若已被 delete-all 覆盖则删除刚生成的图片并放弃写回缓存。
 
 #### HARDWARE 到 ARGB_8888 转换
 
@@ -701,7 +700,7 @@ DEGRADED ← (anyDegraded 且 state != INIT，可从 LOADING/READY 进入)
 │   ├── 1712345678.webp                   # 屏蔽快照截图 (WebP 80%)
 │   ├── 1712345679.webp                   # 修改替换图片
 │   └── ...
-├── com.kaisar.xposed.godmode/            # GodModePro UI 自身
+├── com.kaisar.xposed.godmode/               # GodModePro UI 自身
 │   ├── ...                               
 │   └── ...
 └── ...
@@ -798,7 +797,7 @@ if (!mHandle.hasMessages(MSG_CLEAN_ORPHANS)) {
 | `PermissionEnforcer` | UID 校验 | control |
 | `ServiceObserver` | 主线程桥接 | ipc |
 | `SharedViewModel` | IPC 观察者注册/注销 + 规则数据驱动 UI | app |
-| `IGodModeManager` | AIDL 服务接口 (16 方法，含日志转发 `log(...)`) | app/aidl |
+| `IGodModeManager` | AIDL 服务接口（含日志转发 `log(...)`） | app/aidl |
 | `IObserver` | AIDL 回调接口 (2 方法) | app/aidl |
 | `XServiceManager` | 系统服务注入框架 | libxservicemanager |
 | `RuleRecord` | Parcelable + Gson 规则数据 (40 字段) | app |

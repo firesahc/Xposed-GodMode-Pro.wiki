@@ -11,7 +11,7 @@
 | `Activity` | `onPostResume()` | `LifecycleHooks` 发布 Activity RESUME 事件，`RuleLifecycleManager` 消费后注册布局监听并应用规则 |
 | `Activity` | `onDestroy()` | `LifecycleHooks` 发布 Activity DESTROY 事件，`RuleLifecycleManager` 消费后清理监听器和 Activity 级缓存 |
 | `Activity` | `dispatchKeyEvent(KeyEvent)` | 音量键控制编辑面板 |
-| `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（选择、拖拽移除/修改） |
+| `View` | `dispatchTouchEvent(MotionEvent)` | 触摸交互（点击选择，编辑操作由工具栏处理） |
 | `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
 | `RecyclerView.Adapter` | `onViewRecycled(ViewHolder)` | View 回收时撤销所有已应用规则，防止缓存误命中（根因修复：消除信息流规则逐步吞噬元素） |
 | `RecyclerView.Adapter` | `bindViewHolder(ViewHolder, int)` | item 绑定完成后快速应用可重复规则，减少动态列表闪烁 |

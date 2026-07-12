@@ -34,7 +34,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.8.0, versionCode=51)
+  ├── AboutFragment — 版本信息 (v6.8.0, versionCode 51)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -156,7 +156,7 @@ onCreatePreferences() [主线程]
 ### 当前版本
 
 ```
-versionCode: 51
+versionCode: 动态计算（Git 提交数）
 versionName: 6.8.0
 ```
 
@@ -180,7 +180,7 @@ Xposed-GodModePro/
 └── libxservicemanager/    # 系统服务注入框架（clipboard 私有事务桥）
 ```
 
-> `editor/rule/` 存放 `RuleRecordFactory` 与 `ViewSnapshot`，`editor/save/` 存放 `ModificationSaver`，`editor/IRuleEditor` + `RuleEditorClient` 作为编辑器到 Binder IPC 的适配层；`orchestrator/event/` 存放 `ActivityLifecycleEvent`、`RulesChangedEvent` 等 app 层事件 DTO。engine 的 `event/` 只保留通用 EventBus 与 `@Subscribe`。
+> `editor/rule/` 存放 `RuleRecordFactory` 与 `ViewSnapshot`，`editor/runtime/` 存放 `ModifySaveCoordinator`，`editor/IRuleEditor` + `RuleEditorClient` 作为编辑器到 Binder IPC 的适配层；`orchestrator/event/` 存放 `ActivityLifecycleEvent`、`RulesChangedEvent` 等 app 层事件 DTO。engine 的 `event/` 只保留通用 EventBus 与 `@Subscribe`。
 
 构建命令：
 
@@ -323,7 +323,7 @@ logcat -s ModuleBootstrap:D | grep "injection complete"
 
 - 确认 Xposed 模块已正确注入 system_server（日志搜索 `inject success`）
 - 确认 `XServiceManager` 初始化成功（日志搜索 `XServiceManager inject success`）
-- 如果 `RuleServiceClient.getDefault()` 返回空，会自动 fallback 到 `IGodModeManager.Default` 空实现，每个方法返回默认值，不会崩溃
+- 如果 `RuleServiceClient.getDefault()` 无法连接服务，会记录连接错误并使用安全默认值
 
 ### 备份与恢复
 
@@ -377,7 +377,7 @@ Log.isLoggable("GodModePro", level) || Log.isLoggable(tag, level)
 
 ### 统一文件日志（v6.8+）
 
-GodModePro 采用**统一日志架构**——所有进程的日志最终写入 system_server 中的同一个文件 `/data/misc/godmode/godmodepro.log`，由 `GodModeLog`（位于 `control/` 包）管理：
+GodModePro 采用**统一日志架构**——所有进程的日志最终写入 system_server 中的同一个文件 `/data/misc/godmode/godmodepro.log`，由 `GodModeProLog`（位于 `control/` 包）管理：
 
 ```
 日志流程:
@@ -385,15 +385,15 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
     Logger.d/i/w/e(TAG, msg)
       → Logger.dispatch(level, tag, msg)        // 通过 ThreadPools.IO 异步派发
         → Writer                                  // Logger.setWriter() 注入
-          → RuleServiceClient.forwardLog()        // IPC Binder → system_server
-            → RuleServiceServer.log()
-              → GodModeLog.write()               // 写入统一文件
+    → RuleServiceClient.forwardLog()        // IPC Binder → system_server
+             → RuleServiceServer.log()
+               → GodModeProLog.write()               // 写入统一文件
 
   system_server 进程:
     Logger.d/i/w/e(TAG, msg)
       → Logger.dispatch(level, tag, msg)
-        → Writer (Lambda: GodModeLog.write 直调)
-          → GodModeLog.write()                   // 同进程直写统一文件
+        → Writer (Lambda: GodModeProLog.write 直调)
+          → GodModeProLog.write()                   // 同进程直写统一文件
 ```
 
 ```
@@ -404,9 +404,9 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 
 | 进程 | 写入方式 | 路径 |
 |------|----------|------|
-| system_server | `GodModeLog.write()` 同进程直写 | `/data/misc/godmode/godmodepro.log` |
-| 目标 App 进程 | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeLog.write()` | 同上 |
-| GodModePro UI | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeLog.write()` | 同上 |
+| system_server | `GodModeProLog.write()` 同进程直写 | `/data/misc/godmode/godmodepro.log` |
+| 目标 App 进程 | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
+| GodModePro UI | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
 
 **目录与权限:** 首次写入时自动创建 `/data/misc/godmode/`：
 - 目录设为 owner 可读 + 世界可写/可执行（跨 UID 共享目录创建文件需要）
@@ -447,7 +447,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `ObserverRegistry` | 观察者注册表 |
 | `PreviewHandler` | 预览处理器 |
 | `PropertyEditorPanel` | 属性编辑面板 |
-| `RemoveGestureHandler` | 移除拖拽手势 |
+| `BlockHandler` | 工具栏屏蔽操作 |
 | `RuleRepository` | 规则仓库（RuleCache + RuleStore） |
 | `RuleRecordDetailsFragment` | 规则详情页 |
 | `RuleRecordFactory` | 规则工厂（`editor/rule/`） |
