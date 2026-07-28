@@ -1,5 +1,7 @@
 # Xposed 钩子清单
 
+> **版本与权威性：** 本页是正式版 **v6.8.0** 的 Hook 清单，不是开发中版本的架构清单。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+
 模块通过 Xposed 框架在目标应用进程注入以下钩子。入口点为 `inject` 包下的 `ModuleBootstrap`，负责协调 Zygote 初始化、系统服务注入及目标应用注入。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
 
 ## 注入点总览

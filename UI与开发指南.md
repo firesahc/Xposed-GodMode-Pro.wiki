@@ -321,8 +321,7 @@ logcat -s ModuleBootstrap:D | grep "injection complete"
 
 ### IPC 通信失败
 
-- 确认 Xposed 模块已正确注入 system_server（日志搜索 `inject success`）
-- 确认 `XServiceManager` 初始化成功（日志搜索 `XServiceManager inject success`）
+- 确认 `XServiceManager` 已在 system_server 安装桥（日志搜索 `clipboard transaction bridge installed`）
 - 如果 `RuleServiceClient.getDefault()` 无法连接服务，会记录连接错误并使用安全默认值
 
 ### 备份与恢复

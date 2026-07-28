@@ -1,6 +1,10 @@
+# Xposed 注入详解
+
+> **版本与权威性：** 本页回顾正式版 **v6.8.0**，不作为开发中版本的注入架构规范。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+
 ## 概述
 
-Xposed-GodModePro 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `ModuleBootstrap`（位于 `com.kaisar.xposed.godmode.inject` 包）同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
+v6.8.0 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `ModuleBootstrap`（位于 `com.kaisar.xposed.godmode.inject` 包）同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
 
 ## 入口声明
 

@@ -1,8 +1,10 @@
 # XServiceManager 详解
 
+> **版本与权威性：** 本页回顾正式版 **v6.8.0** 集成的 XServiceManager，不作为开发中版本的规范。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+
 ## 概述
 
-XServiceManager 是 GodModePro 在 `system_server` 中暴露常驻 Binder 服务的基础设施。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
+XServiceManager 是 v6.8.0 在 `system_server` 中暴露常驻 Binder 服务的基础设施。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
 
 当前实现的关键点：
 

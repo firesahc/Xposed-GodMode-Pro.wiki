@@ -1,5 +1,8 @@
 **上帝模式Pro Wiki**
 
+- **范围：正式版 v6.8.0 事后总结**
+- **开发架构权威：[主仓库 docs](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)**
+
 - **入门与使用**
   - [入门指南](入门指南)
   - [UI与开发指南](UI与开发指南)

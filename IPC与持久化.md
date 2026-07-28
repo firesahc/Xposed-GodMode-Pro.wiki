@@ -1,4 +1,8 @@
-GodModePro 的架构采用 Client-Server 模式。规则编辑 UI 运行在目标 App 进程中，而规则存储和持久化运行在 SystemServer 进程中。两者通过 Binder IPC 通信，由 AIDL 定义接口契约。
+# IPC 与持久化
+
+> **版本与权威性：** 本页回顾正式版 **v6.8.0**，其中“当前”均指 v6.8.0，不代表开发中代码。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+
+v6.8.0 的架构采用 Client-Server 模式。规则编辑 UI 运行在目标 App 进程中，而规则存储和持久化运行在 SystemServer 进程中。两者通过 Binder IPC 通信，由 AIDL 定义接口契约。
 
 ---
 
