@@ -1,10 +1,10 @@
 # Xposed 注入详解
 
-> **版本与权威性：** 本页回顾正式版 **v6.8.0**，不作为开发中版本的注入架构规范。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+> **版本与权威性：** 本页反映当前主线 **v6.10.x** 的注入层。旧版 v6.8.0 为事后总结，现行规范以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)（[`6.10 IPC 合同`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/6.10-ipc-authority.md)）为准。
 
 ## 概述
 
-v6.8.0 的注入层是连接 Xposed Framework 和 GodModePro 业务逻辑的桥梁。它负责在 Zygote 进程初始化和应用加载阶段完成资源准备、Hook 注册、规则分发和编辑模式管理。入口类 `ModuleBootstrap`（位于 `com.kaisar.xposed.godmode.inject` 包）同时实现了 `IXposedHookZygoteInit` 和 `IXposedHookLoadPackage` 两个接口。
+v6.10.x 的注入层仍是连接 Xposed Framework 与业务逻辑的桥梁，但在 6.10 合同硬切后新增两条 guard：① `AppInjector` 在 `RuleServiceClient.awaitReady` 握手失败时 **不安装任何业务 Hook**（避免半初始化）；② `HookRegistry` 对 Recycler 三 Hook 采用 **分装独立安装**，ROM 缺一不影响其余。入口类 `ModuleBootstrap`（`com.kaisar.xposed.godmode.inject`）同时实现 `IXposedHookZygoteInit` 与 `IXposedHookLoadPackage`。
 
 ## 入口声明
 
@@ -86,26 +86,38 @@ ModuleBootstrap.handleLoadPackage(lpparam)
 
 对于非系统应用，执行完整的四步注入流程。
 
-注入前会先检查进程名，只有 `processName == packageName` 的主进程才安装编辑 Hook；非主进程会记录跳过日志并返回。这样可以降低浏览器、WebView 和多进程应用中的全局副作用。阻断列表命中时同样会在安装 Hook 前跳过。
+注入前会先检查进程名与阻断列表（`BlockListChecker`），只有 `processName == packageName` 的主进程才进入注入。6.10 额外要求先完成 IPC 握手，失败直接返回，不安装任何副作用 Hook。
 
-## AppInjector.inject() 四步注入
+## AppInjector.inject() 四步注入（v6.10 guard）
 
 ```java
-// AppInjector.inject() 内部实现，由 ModuleBootstrap.handleLoadPackage() 调用
-void inject(XC_LoadPackage.LoadPackageParam lpp, String packageName) {
-    hookActivityOnResume();         // 1. 记录当前 Activity
-    hookActivityOnCreate();         // 2. 注入模块资源 + 编辑器面板
-    HookRegistry.registerAll();     // 3. 注册全部 Hook
-    registerObserver(packageName);  // 4. IPC 观察者注册
+// AppInjector.inject() 实际代码（app/inject/AppInjector.java）
+public void inject(LoadPackageParam lpp, String packageName) {
+    RuleServiceClient c = RuleServiceClient.getDefault();
+    c.installProcessLogging(packageName);          // 0. 日志 sink 先装
+    if (!c.awaitReady(2500L)) {                   // 1. descriptor + fingerprint 硬切
+        Logger.e(TAG, "IPC handshake failed; skip hooks for " + packageName
+                + ", state=" + c.getServiceState());
+        return;                                    // ← 半初始化 guard
+    }
+    HookRegistry.HookInstallReport r = HookRegistry.registerAll(switchProp); // 2. 装 Hook
+    if (!r.coreReady) {                           //    核心 Hook 缺失 → 不装 runtime
+        Logger.e(TAG, "lifecycle hooks unavailable; skip runtime for " + packageName);
+        return;
+    }
+    RuleManager.init(packageName);                // 3. Binder 主通道 + generation
+    c.addBinderDeathListener(() -> ModuleBootstrap.notifyEditModeChanged(false));
+    c.addObserver(packageName, new ServiceObserver(callback)); // 4. IRuleObserver
 }
 ```
 
-| 步骤 | 方法 | 作用 |
+| 步骤 | 方法 | 作用（6.10） |
 |------|------|------|
-| 1 | `hookActivityOnResume()` | Hook `Activity.onResume()`，在 `afterHookedMethod` 中调用 `sEditorOrchestrator.setActivity()`，用 `WeakReference<Activity>` 记录当前前台 Activity |
-| 2 | `hookActivityOnCreate()` | Hook `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启（`switchProp.get() == true`），通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板 |
-| 3 | `HookRegistry.registerAll()` | (原 `registerHooks()`) 注册六个 Hook：ActivityResumeHook、ActivityCreateHook、LifecycleHooks、DebugHooks、TouchHook、KeyHook |
-| 4 | `registerObserver()` | 通过 `RuleServiceClient.getDefault().addObserver(packageName, new ServiceObserver())` 注册 IPC 观察者，接收 system_server 推送的编辑模式和规则变更通知 |
+| 0 | `installProcessLogging()` | 为 `Logger` 与 `XServiceManager.LogDelegate` 装 durable sink，后续 `forwardLog` 走同一合同 |
+| 1 | `awaitReady(2500)` | 3 次重试 +(80/160ms) 拿 `IBinder` → 校验 descriptor → 校验 `ServiceIdentity{protocol,build,fingerprint}`，任一不一致进 `REBOOT_REQUIRED` 粘性 |
+| 2 | `HookRegistry.registerAll()` | 注册六类 Hook；返回 `coreReady` 标记核心 `LifecycleHooks` 是否就绪；Recycler 三 Hook 分装，异常隔离 |
+| 3 | `RuleManager.init()` | 绑定 `IRuleService` 获取首份 `SharedMemory` 快照，`ServiceObserver` 回调直达 `RuleManager.acceptServiceSnapshot` |
+| 4 | `addObserver()` | 注册 `IRuleObserver`，服务端回 `ObserverRegistrationParcel{editEnabled, editRevision, generation}` 对齐本地态 |
 
 ## 六大 Hook 详解
 

@@ -1,17 +1,17 @@
 # XServiceManager 详解
 
-> **版本与权威性：** 本页回顾正式版 **v6.8.0** 集成的 XServiceManager，不作为开发中版本的规范。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+> **版本与权威性：** 本页反映当前主线 **v6.10.x** 集成的 XServiceManager。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。历史实现对比仍保留，但所指"当前"均为 6.10.x。
 
 ## 概述
 
-XServiceManager 是 v6.8.0 在 `system_server` 中暴露常驻 Binder 服务的基础设施。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
+XServiceManager 是 **v6.10.x** 在 `system_server` 中暴露常驻 `IRuleService`（`godmode`）的底层桥。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。**6.10 的新合同 `IRuleService` 仍复用此桥**，`RuleServiceClient.ensureConnection()` 先经 `XServiceManager` 拿 `IBinder`，再做 `descriptor + ServiceIdentity` 硬切。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
 
-当前实现的关键点：
+当前实现的关键点（6.10 视角）：
 
-- `RuleServiceServer` 仍运行在 `system_server`，负责规则缓存、持久化和观察者通知。
-- `XServiceManager.initForSystemServer()` 只在真实 `system_server` 进程生效，返回 `boolean` 表示是否成功。
-- 自定义服务存入 XServiceManager 内部 `sCache`，例如 `"godmode" -> RuleServiceServer`。
-- 客户端通过 `ServiceManager.checkService("clipboard")` 拿到系统 clipboard Binder，然后发送 XServiceManager 私有事务码。
+- `RuleServiceServer` 仍运行在 `system_server`，但实现面已从旧 `IGodModeManager.Stub` 切换为 `IRuleService.Stub`，负责规则缓存、持久化、租约与撤销账本。
+- `XServiceManager.initForSystemServer()` 只在真实 `system_server` 进程生效，返回 `boolean` 表示是否成功；`ServiceBootstrapper.bootstrap()` 会据此打日志（失败经 `getLastError()` 暴露）。
+- 自定义服务存入 XServiceManager 内部 `sCache`，例如 `"godmode" -> RuleServiceServer(IRuleService)`。
+- 客户端通过 `ServiceManager.checkService("clipboard")` 拿到系统 clipboard Binder，然后发送 XServiceManager 私有事务码；上层 `RuleServiceClient` 在此之上做 `descriptor + ServiceIdentity{fingerprint}` 硬切。
 - `system_server` 内 Hook `android.content.IClipboard$Stub.onTransact()`，只拦截私有事务码（`TRANSACTION_ping` / `TRANSACTION_getService` / `TRANSACTION_getStatus`），普通剪贴板事务保持系统原始路径。
 
 这套实现避免了旧方案替换全局 clipboard Binder 带来的副作用，尤其降低浏览器、WebView 或依赖剪贴板服务的应用在 Android 10 上受到影响的风险。

@@ -1,3 +1,7 @@
+# UI 与开发指南
+
+> **版本与权威性：** 本页反映 **v6.10.x** 的 UI 与构建。旧版 v6.8.0 为事后总结，现行规范以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+
 ## UI 界面
 
 ### 主设置界面
@@ -34,7 +38,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-  ├── AboutFragment — 版本信息 (v6.8.0, versionCode 51)
+   ├── AboutFragment — 版本信息 (v6.10.1, versionCode = git 提交数, fingerprint = iruleservice-61000-fd-mutate-v3)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -153,12 +157,19 @@ onCreatePreferences() [主线程]
 | **Android SDK** | API 35 (compileSdk / targetSdkVersion) |
 | **minSdkVersion** | API 29 (Android 10) |
 
-### 当前版本
+### 当前版本（6.10.1 基线）
 
 ```
-versionCode: 动态计算（Git 提交数）
-versionName: 6.8.0
+versionCode: git rev-list --count HEAD 单调递增（不手工维护）
+versionName: 6.10.1 基线
+  - HEAD 恰落 v6.10.1 tag 且工作区干净 → 纯净发行版（无后缀）
+  - 其余 → 自动追加 -dev-yyyyMMdd.HHmm
+  例：v6.10.1-dev-20250901.1030
+contractFingerprint: iruleservice-61000-fd-mutate-v3
+protocolVersion: 61000 （与 6.9 冻结线硬切，不兼容旧 IGM）
 ```
+
+> 6.10 已删旧 `IGodModeManager`/`IObserver`，同为 61000 但指纹不匹配需重启 system_server。
 
 ### 模块构建
 
@@ -251,26 +262,27 @@ pluginManagement {
 
 ### 开发要点
 
-#### 添加新规则类型
+#### 添加新规则类型（6.10 ADR-0001 约束）
 
-需要 5 步操作：
+> **禁止新增"便捷字段"绕过 wire：** 新字段先归入 `MatchSpec`/`RuleEffect`/`RuleSlotKey` 之一，`RuleRecord` 仅作扁平兼容聚合。
 
-1. **`RuleFields` 接口** — 新增 getter 方法声明
-2. **`RuleRecord`** — 新增字段，同步更新 toString / hashCode / equals / Parcel 读写 / clone
-3. **`RuleMatchSpec`** — 新增同名字段（引擎端 POJO）
-4. **`RuleMapper.copyTo()`** — 新增映射行：`dst.field = src.getField()`
-5. **按需实现** — `MatchSpec` / `ActionSpec` 工厂方法、`CompositeMatcher` 匹配逻辑、`RuleApplier` 执行逻辑
+1. **`MatchSpec` / `RuleEffect.WireValues`** — 新增 getter/builder 字段（`engine/rule/`）
+2. **`RuleRecord.RecordTypeAdapter` + `RuleRecord(Parcel)`** — 新增扁平 JSON 键与 Parcel 槽位（保持旧顺序展开，不暴露嵌套）
+3. **`RuleSlotKey` / `RuleDiff` / `AppliedState` 等运行时** — 按需更新“有效语义”比较（`hasSameRuntimeSemantics` 而非 `equals`）
+4. **`CompositeMatcher` / `RemoveApplier` / `ModifyApplier`** — 匹配或执行语义
+5. **Golden 测试** — `RuleRecord` JSON/ Parcel/ ZIP V1 往返 + `effect/ match` 分离测试（`RuleEffectTest`/`MatchSpecTest`/`RuleSlotKeyTest`）
 
-> 引擎端 (`engine/.../engine/rule/RuleMatchSpec.java`) 的字段总数必须与 app 端保持一致（当前均为 40 字段）。增减字段时同步修改两端。
+> v6.10 不迁移数据、不引入 `RuleDocument/TargetPlan/ActionPlan/RuleId` 等新模型，字段变更必须保持旧归档可在新版完整反序列化。
 
-#### 新增 IPC 方法
+#### 新增 IPC 方法（6.10 IRuleService 单合同）
 
-需要 4 步操作：
+新合同为硬切，不再增量加方法。如需演进：
 
-1. **`IGodModeManager.aidl`** — 声明新方法
-2. **`RuleServiceServer`** — 实现 `Stub` 中的对应方法
-3. **`RuleServiceClient`** — 添加代理方法（app 端调用入口）
-4. **`RuleRepository`** — 添加异步处理消息和 handler 方法（如需异步 I/O）
+1. ** bump `PROTOCOL_VERSION` + `CONTRACT_FINGERPRINT`** — `RuleServiceContract` 唯一指纹（如 `iruleservice-61000-fd-mutate-v4`）
+2. **`IRuleService.aidl` + 关联 `*Parcel.java`** — 新增 transaction 与 parcel，保持旧 transaction 不语义变更
+3. **`RuleServiceServer` + `OperationLeaseController/Coordinator`** — 新增 `OP_*` 互斥与权限判定
+4. **`RuleServiceClient` + `ServiceDiagnostic`** — 握手、诊断与 `REBOOT_REQUIRED` 感知
+5. **`scripts/verify-stabilization.ps1` 门禁 + 模拟器/真机验证** — JVM / AndroidTest / 注入 / Binder death / Recycler 等独立证据
 
 ---
 

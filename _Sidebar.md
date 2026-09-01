@@ -1,6 +1,6 @@
 **上帝模式Pro Wiki**
 
-- **范围：正式版 v6.8.0 事后总结**
+- **当前基线：v6.10.x（61000 / `iruleservice-61000-fd-mutate-v3`）**
 - **开发架构权威：[主仓库 docs](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)**
 
 - **入门与使用**
@@ -12,6 +12,7 @@
   - [Hook清单](Hook清单)
   - [Xposed注入详解](Xposed注入详解)
   - [IPC与持久化](IPC与持久化)
+  - [撤销与租约](撤销与租约)
   - [XServiceManager详解](XServiceManager详解)
 
 - **引擎与工具**

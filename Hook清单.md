@@ -1,8 +1,8 @@
 # Xposed 钩子清单
 
-> **版本与权威性：** 本页是正式版 **v6.8.0** 的 Hook 清单，不是开发中版本的架构清单。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。
+> **版本与权威性：** 本页反映当前主线 **v6.10.x** 的 Hook 清单。规范性设计以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs) 为准。旧版 v6.8.0 冻结细节见 `docs/6.9-stabilization.md`。
 
-模块通过 Xposed 框架在目标应用进程注入以下钩子。入口点为 `inject` 包下的 `ModuleBootstrap`，负责协调 Zygote 初始化、系统服务注入及目标应用注入。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
+模块通过 Xposed 框架在目标应用进程注入以下钩子。入口点为 `inject/ModuleBootstrap`，`AppInjector` 在 **握手失败或核心 Hook 未就绪时不安装业务 Hook**（避免半初始化进入宿主进程）。完整的注入流程和实现细节请参见 [Xposed注入详解](Xposed注入详解)。
 
 ## 注入点总览
 
@@ -17,36 +17,47 @@
 | `RecyclerView.Adapter` | `notifyDataSetChanged()` | 数据变更后重新应用规则 |
 | `RecyclerView.Adapter` | `onViewRecycled(ViewHolder)` | View 回收时撤销所有已应用规则，防止缓存误命中（根因修复：消除信息流规则逐步吞噬元素） |
 | `RecyclerView.Adapter` | `bindViewHolder(ViewHolder, int)` | item 绑定完成后快速应用可重复规则，减少动态列表闪烁 |
-| `IClipboard.Stub` | `onTransact(int, Parcel, Parcel, int)` | system_server 中处理 XServiceManager 私有事务码 |
+| `IClipboard.Stub` | `onTransact(int, Parcel, Parcel, int)` | system_server 中处理 XServiceManager 私有事务码（`_XPG/_XSM/_XST`） |
 
-## 注入流程
+## 6.10 新增 guard 与稳定性
+
+- **握手失败不装 Hook**：`AppInjector.inject()` 先 `awaitReady(2500ms)` 做 `descriptor + ServiceIdentity` 硬切，失败直接 `return`，避免半初始化状态污染宿主进程（含 view 树遍历、Recycler Hook 等副作用）。
+- **核心 Hook 未就绪不装 runtime**：`HookRegistry.HookInstallReport.coreReady == false`（如找不到 `Activity.onPostResume`）时跳过 `RuleManager` 与 `Observer`。
+- **Recycler 三 Hook 分装**：`notifyDataSetChanged` / `bindViewHolder` / `onViewRecycled` 独立安装，ROM 缺一个其余仍工作；回调内异常仅记日志，不向宿主抛异常。
+- **主进程过滤**：`processName != packageName` 的推送/WebView 进程直接 `skip non-main process`。
+
+## 注入流程（v6.10 guard）
 
 ```
 initZygote()
-  └─ ModuleResources.init() — 准备模块资源 (AssetManager)
+  └─ ModuleResources.init() — 反射 AssetManager.addAssetPath (替代已废弃 XModuleResources)
 
-ModuleBootstrap.handleLoadPackage(lpparam)  [inject]
-  ├─ "android" & !isFirstApplication
-  │    └─ 输出跳过日志（区分"未激活"与"初始化被跳过"）
-  │
+ModuleBootstrap.handleLoadPackage(lpparam)  [inject/ModuleBootstrap]
+  ├─ 资源包 ID 0x7f 冲突检查 → 直接 reject
+  ├─ !isFirstApplication → 仅 android 包打"初始化被跳过"日志，其余直接返回
   ├─ "android" & isFirstApplication (system_server)
   │    └─ ServiceBootstrapper.bootstrap()
   │        ├─ XServiceManager.setLogDelegate()
-  │        ├─ XServiceManager.initForSystemServer()
-  │        │   └─ installClipboardTransactionHook()
-  │        ├─ XServiceManager.registerService("godmode", RuleServiceServer)
-  │        └─ XServiceManager.flushRegisteredServices()
+  │        ├─ XServiceManager.initForSystemServer() → boolean + getLastError()
+  │        ├─ XServiceManager.registerService("godmode", RuleServiceServer::new) // IRuleService
+  │        └─ XServiceManager.flushRegisteredServices() // 立即创建，解决延迟注册竞态
   │
   └─ 普通应用 → AppInjector.inject()
-       ├─ hookActivityOnResume() — 记录当前 Activity
-       ├─ hookActivityOnCreate() — 注入资源 + 显示面板
-       ├─ HookRegistry.registerAll()  [inject/hooks]
-       │    ├─ LifecycleHooks (发布 Activity 生命周期事件)
-       │    ├─ DebugHooks (调试布局边界)
-       │    ├─ TouchHook (触摸事件拦截)
-       │    └─ KeyHook (音量键事件)
-       ├─ EventBus.register(RuleLifecycleManager)
-       └─ registerObserver() — 注册 IPC 观察者
+       ├─ packageName==processName 且 非 BlockList 校验（否则 skip）
+       ├─ RuleServiceClient.installProcessLogging(pkg) + awaitReady(2.5s)
+       │    └─ 握手失败 → Logger.e "IPC handshake failed; skip hooks" 且不装任何业务 Hook
+       ├─ HookRegistry.registerAll(switchProp) → HookInstallReport{coreReady}
+       │    └─ coreReady==false → 仅打日志，不初始化 RuleManager/Observer
+       ├─ HookRegistry.registerAll()  [inject/hooks/HookRegistry]
+       │    ├─ LifecycleHooks (发布 ActivityLifecycleEvent)
+       │    ├─ DebugHooks (SystemProperties/DisplayProperties + 覆盖层抑制)
+       │    ├─ TouchHook (View.dispatchTouchEvent → TouchEventHandler)
+       │    ├─ KeyHook (Activity.dispatchKeyEvent → KeyEventHandler)
+       │    └─ RecyclerAdapterHook(分装: notifyDataSetChanged / bindViewHolder / onViewRecycled)
+       │         └─ 某个 ROM 缺少一个方法时其余仍安装，后续重试不重复安装已成功项
+       ├─ RuleManager.init(packageName) + RuleServiceClient.addBinderDeathListener(clear edit)
+       └─ RuleServiceClient.addObserver(packageName, ServiceObserver(RuleManager 回调))
+            └─ 含 edit/ generation 对账（epoch + revision/generation 丢弃迟到事件）
 ```
 
 ## Hook 概览
