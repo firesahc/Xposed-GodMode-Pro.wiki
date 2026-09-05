@@ -1,6 +1,6 @@
 **上帝模式Pro Wiki**
 
-- **当前基线：v6.10.x（61000 / `iruleservice-61000-fd-mutate-v3`）**
+- **当前基线：v6.11.0（合同 61000 / `iruleservice-61000-fd-mutate-v3` 不变）**
 - **开发架构权威：[主仓库 docs](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)**
 
 - **入门与使用**

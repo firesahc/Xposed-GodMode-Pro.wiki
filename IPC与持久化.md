@@ -76,6 +76,8 @@ public final class RuleServiceContract {
     // snapshot: READY/EMPTY/UNAVAILABLE
     // operation: OP_EDIT/OP_RESTORE/OP_MUTATION/OP_BACKUP
     // mutation: WRITE/UPDATE/DELETE/DELETE_ALL/SET_TOOLBAR
+    // result: 12 态（6.11 起语义分类收纳为静态 helpers：
+    //   isTerminalSuccess/isRetryableTransient/isUncertain，消费侧禁止手写裸比较）
 }
 ```
 
@@ -307,7 +309,8 @@ restoreRules(zipUri):
   要求编辑已关闭且无未完成 mutation 才可 open(OP_RESTORE)
   ZipUtils.uncompress(app cache/restore) + canonical 校验防 Zip Slip
   对每条 RuleRecord:
-    resolveRestoredFile(image/modImage) 合格校验 + 安全解码
+    resolveRestoredFile(image/modImage) 合格校验 + 安全解码（6.11 起与 IPC 写入口同标准：
+    超限拒绝而非降采样放行，失败按既有按条目拒绝通道处理）
     writeRule(pkg, rule, snapshot) 需新图片与规则文件同时落盘成功才发布
     损坏/缺失/越界 → 仅拒绝当条
   # 期间所有 mutate 返回 BUSY；失败不伪造空规则目录
@@ -331,6 +334,6 @@ restoreRules(zipUri):
 | `RuleRepository` | 统一仓库（RuleCache+RuleStore+generation+发布） | `control` |
 | `IncomingImageReader` | pipe → `.incoming-*` → 解码 → 发布 | `control` |
 | `ObserverRegistry/IRuleObserver` | 跨进程观察者（IRuleObserver 替代旧 IObserver） | `control/ipc/contract` |
-| `ServiceDiagnostic/DiagnosticMessages` | 结构化诊断与用户建议 | `ipc` |
+| `ServiceDiagnostic/DiagnosticMessages` | 结构化诊断与用户建议（6.11 起 12 态全覆盖） | `ipc` |
 
 > 租约 CLOSING、撤销 CAS、图片保活与恢复的完整状态机见 [撤销与租约](撤销与租约)。

@@ -38,7 +38,7 @@ SettingsActivity
   │     └── 工具栏自定义
   │
   ├── GuideFragment — 使用说明
-   ├── AboutFragment — 版本信息 (v6.10.1, versionCode = git 提交数, fingerprint = iruleservice-61000-fd-mutate-v3)
+   ├── AboutFragment — 版本信息 (v6.11.0, versionCode = git 提交数, fingerprint = iruleservice-61000-fd-mutate-v3)
   │
   ├── RuleRecordListFragment
   │     ├── RecyclerView 展示规则列表
@@ -157,15 +157,15 @@ onCreatePreferences() [主线程]
 | **Android SDK** | API 35 (compileSdk / targetSdkVersion) |
 | **minSdkVersion** | API 29 (Android 10) |
 
-### 当前版本（6.10.1 基线）
+### 当前版本（6.11.0 基线）
 
 ```
 versionCode: git rev-list --count HEAD 单调递增（不手工维护）
-versionName: 6.10.1 基线
-  - HEAD 恰落 v6.10.1 tag 且工作区干净 → 纯净发行版（无后缀）
+versionName: 6.11.0 基线
+  - HEAD 恰落 v6.11.0 tag 且工作区干净 → 纯净发行版（无后缀）
   - 其余 → 自动追加 -dev-yyyyMMdd.HHmm
-  例：v6.10.1-dev-20250901.1030
-contractFingerprint: iruleservice-61000-fd-mutate-v3
+  例：v6.11.0-dev-20250901.1030
+contractFingerprint: iruleservice-61000-fd-mutate-v3（自 6.10 未变）
 protocolVersion: 61000 （与 6.9 冻结线硬切，不兼容旧 IGM）
 ```
 
@@ -447,6 +447,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `CrashHandler` | 崩溃捕获 |
 | `DebugHooks` | 调试布局模式 |
 | `EditModeController` | 编辑模式控制 |
+| `EditModeSnapshot` | 编辑态单快照（6.11+，QS/通知经此读取，不再各拼 available 谓词） |
 | `EditorOrchestrator` | 编辑器编排 |
 | `EventBus` | 事件总线 |
 | `FileUtils` | 文件工具（`app/util/`） |
@@ -467,7 +468,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `RuleServiceServer` | AIDL 服务端 |
 | `SettingsFragment` | 设置界面 |
 | `SharedViewModel` | 共享 ViewModel |
-| `ToolbarPrefsManager` | 工具栏偏好 |
+| `ToolbarPrefsManager` | 工具栏偏好（SettingsFragment 复用其解析，6.11 起单实现） |
 | `ViewController` | 视图分发器 |
 | `ViewCompat` | View 兼容工具 |
 | `ViewSnapshot` | 修改规则原始状态快照（`editor/rule/`） |
