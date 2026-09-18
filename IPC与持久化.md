@@ -1,8 +1,8 @@
 # IPC 与持久化
 
-> **版本与权威性：** 本页反映当前开发主线 **v6.10.x** 的唯一跨进程合同。规范性设计以主仓库 [`docs/6.10-ipc-authority.md`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/6.10-ipc-authority.md) 与 [`docs/adr/0002-6-10-ipc-authority.md`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/adr/0002-6-10-ipc-authority.md) 为准。旧 `IGodModeManager`/`IObserver`/`AssetWriteSession`/`openAssetWrite()` 已删除，不提供双协议 fallback；`RuleRecord` JSON/Parcelable/ZIP V1 不变。
+> **版本与权威性：** 本页反映当前开发主线 **post-6.11.0** 的唯一跨进程合同。规范性设计以主仓库 [`docs/6.10-ipc-authority.md`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/6.10-ipc-authority.md) 与 [`docs/adr/0002-6-10-ipc-authority.md`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/adr/0002-6-10-ipc-authority.md) 为准。旧 `IGodModeManager`/`IObserver`/`AssetWriteSession`/`openAssetWrite()` 已删除，不提供双协议 fallback；`RuleRecord` JSON/Parcelable/ZIP V1 不变。6.11.0 之后客户端旧 `RuleServiceClient` 已删除，原职责拆分为七个门面（`ServiceConnection/LogBridge/RuleReader/ObserverCenter/LeaseHub/RuleEditorClient/ImageStore`）。
 
-v6.10 保持 v6.9 的规则数据面不动，只收敛"谁能写、如何通知、如何判定服务可信"。`system_server` 内的 `RuleRepository` 是唯一写入权威，客户端只通过 `RuleServiceClient` 持有的 `IRuleService` 间接访问它。
+v6.10 保持 v6.9 的规则数据面不动，只收敛"谁能写、如何通知、如何判定服务可信"。`system_server` 内的 `RuleRepository` 是唯一写入权威，客户端只通过七个门面持有的 `IRuleService` 间接访问它（建连 `ServiceConnection`、日志 `LogBridge`、快照读 `RuleReader`、观察者 `ObserverCenter`、租约 `LeaseHub`、编辑写入 `RuleEditorClient`、图片 `ImageStore`）。
 
 ---
 
@@ -11,18 +11,25 @@ v6.10 保持 v6.9 的规则数据面不动，只收敛"谁能写、如何通知�
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                        目标 App / 管理端进程 (Client)                        │
-│                                                                          │
+│              （旧 RuleServiceClient 已删除，下为七门面分工）                  │
 │  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────┐     │
-│  │ ViewController│   │  RuleServiceClient   │   │  IRuleService    │     │
-│  │ (编排)        │◄──│  (DCL 单例, ipc/)    │──▶│  (Stub.asInterface)│    │
+│  │ ViewController│   │  ServiceConnection   │   │  IRuleService    │     │
+│  │ (编排)        │◄──│  (DCL 单例, 建连)    │──▶│  (Stub.asInterface)│    │
 │  └───────┬───────┘   └──────────┬───────────┘   └─────────┬────────┘     │
 │          │               ▲      │  descriptor + identity   │              │
 │          │               │      │  SharedMemory 快照        │ Binder IPC   │
 │          │               │      │  pipe FD mutate           │ (clipboard)  │
 │  ┌───────────────┐       │      │                           │              │
 │  │ServiceObserver│───────┘      │  IRuleObserver (edit+rules)              │
-│  │(主线程桥接ipc)│  ILeaseOwner  │                           │              │
-│  └───────────────┘  (租约 owner)│                           │              │
+│  │(implements    │  ┌──────────┴──────────┐                 │              │
+│  │ObserverCenter │  │RuleReader(快照)/     │                 │              │
+│  │.ObserverCall- │  │ObserverCenter(观察+  │                 │              │
+│  │back, 主线程桥接)│ │编辑投影)/LeaseHub    │                 │              │
+│  └───────────────┘  │(租约)/LogBridge(日志) │                 │              │
+│                     │/RuleEditorClient(编辑 │                 │              │
+│                     │写入, editor包)/       │                 │              │
+│                     │ImageStore(图片)       │                 │              │
+│                     └─────────────────────┘                 │              │
 └───────────────────────────────────────────────────────────┼──────────────┘
                                                             │
 ┌───────────────────────────────────────────────────────────┼──────────────┐
@@ -93,11 +100,11 @@ public final class RuleServiceContract {
 - `ObserverRegistrationParcel addObserver(String packageName, IRuleObserver observer)` / `removeObserver(...)` — 注册即回 `editEnabled/editRevision/generation`
 - `ParcelFileDescriptor openImageFileDescriptor(String filePath)` / `String getToolbarHiddenItems(String scope)` / `void log(…)` — 受限图片/配置/日志
 
-旧 `IGodModeManager`/`IObserver` 的 `hasLight/setEditMode/isInEditMode/getAllRules:AppRules/writeRule(Bitmap)` 等已删除，`RuleServiceClient` 名义保留但内部只实现新合同。
+旧 `IGodModeManager`/`IObserver` 的 `hasLight/setEditMode/isInEditMode/getAllRules:AppRules/writeRule(Bitmap)` 等已删除，旧 `RuleServiceClient` 亦已删除，其职责按建连/日志/快照/观察/租约/编辑写入/图片拆入七门面，内部只实现新合同。
 
 ### descriptor 硬切与粘性 REBOOT_REQUIRED
 
-客户端每次 `ensureConnection()`：
+客户端每次 `ServiceConnection.ensureConnection()`：
 
 ```
 1. XServiceManager.getService("godmode") 拿到 IBinder
@@ -119,7 +126,7 @@ public final class RuleServiceContract {
 - `SharedMemory.create("godmode-"+label, bytes.length)` → `mapReadWrite().put(bytes)` → `setProtect(PROT_READ)` → 返回 `RuleSnapshotParcel{status, packageName, generation, payloadLength, sha256, memory}`
 - 空集合 → `SNAPSHOT_EMPTY`，未就绪/异常 → `SNAPSHOT_UNAVAILABLE`
 
-客户端 `RuleServiceClient.readSnapshot()`：
+客户端 `RuleReader.readSnapshot()`：
 
 - 校验 `payloadLength` ∈ [0,8MiB] 且 `payloadLength ≤ buffer.remaining()`
 - `sha256(bytes).equalsIgnoreCase(snapshot.sha256)` 校验失败则丢弃并记录 `checksum_mismatch`
@@ -130,7 +137,7 @@ public final class RuleServiceContract {
 
 ### FD mutate：一次性匿名 pipe
 
-客户端 `RuleServiceClient.mutateResult()`：
+客户端 `RuleEditorClient.mutateResult()`（`editor` 包，经 `writeUndoableRule` 等入口调用）：
 
 ```java
 String requestId = UUID.randomUUID().toString();
@@ -225,16 +232,16 @@ persistNow(packageName, json, generation):
 - `ObserverProxy` 包装 `(packageName, IRuleObserver)`，注册以 `observer.asBinder()` 去重
 - `notifyObserverRuleChanged(package, generation)` 仅通知包名相等或 `"*"`（管理端）
 - `addObserver()` 返回 `ObserverRegistrationParcel{status, editEnabled, editRevision, ruleGeneration}` 供客户端对齐
-- `ServiceObserver`（client）在 Binder 线程收回调，经 `Handler(Looper.getMainLooper())` 桥接到 `ModuleBootstrap.notifyViewRulesChanged()` → `EventBus post RulesChangedEvent` → `RuleLifecycleManager` 消费
+- `ServiceObserver`（client）`implements ObserverCenter.ObserverCallback`，在 Binder 线程收回调，经 `Handler(Looper.getMainLooper())` 桥接到 `RuleManager.acceptServiceSnapshot()` → `EventBus post RulesChangedEvent`（显式 old/new 快照，唯一发布端）→ `RuleLifecycleManager` 消费；观察者注册与编辑投影直调 `ObserverCenter`，快照解码直调 `RuleReader`，不再经统一 Client 中转
 
 ---
 
-## RuleServiceClient 懒加载 + Binder 重连
+## ServiceConnection 懒加载 + Binder 重连
 
 DCL 单例 + `ensureConnection()` 按需重连：
 
 ```
-getDefault() → ensureConnection()
+ServiceConnection.getDefault() → ensureConnection()
   ├─ 快速路径: mConnection != null && binder.isBinderAlive() && READY
   └─ 慢速路径(加锁): connectWithRetry() → descriptor → getServiceIdentity
      → 校验失败 → markRebootRequired(REBOOT_REQUIRED 粘性)
@@ -244,9 +251,9 @@ getDefault() → ensureConnection()
 
 - `connectWithRetry()`：`XServiceManager.pingBridge()` 前置探测 → `getService("godmode")`；失败记 `buildBridgeDiagnostic()`；后台 3 次 / 主线程 1 次（80ms/160ms 退避，sleep 避 UI 卡顿）
 - 错误诊断：`ServiceDiagnostic{Type, summary, technicalDetail, userMessage}` 分层——`BRIDGE_UNAVAILABLE` / `DESCRIPTOR_MISMATCH` / `CONTRACT_MISMATCH` / `BINDER_DIED` / `OPERATION_BUSY` / `COMMIT_UNCERTAIN`；底层 `RemoteException` 仅写持久化日志，UI 只显示简明建议
-- 快照 API：`getAllRulesAtLeast(minGeneration)` / `getRulesAtLeast(pkg, minGen)` 最多 3 轮，generation 未满足重读
-- mutation：普通按快照 `containsCommittedRule/contentEquals` 对账，`captureUndo` 按 `topSourceRequestId` 对账；`UNCERTAIN` 保留投影
-- 日志：`installProcessLogging(pkg)` 将 `Logger` 与 `XServiceManager.LogDelegate` 统一桥接到 `forwardLog` → `IRuleService.log()` → `GodModeLog.write()`
+- 快照 API：`RuleReader` 的 `getAllRulesAtLeast(minGeneration)` / `getRulesAtLeast(pkg, minGen)` 最多 3 轮，generation 未满足重读
+- mutation：`RuleEditorClient` 普通写入按快照 `containsCommittedRule/contentEquals` 对账，`captureUndo` 按 `topSourceRequestId` 对账；`UNCERTAIN` 保留投影
+- 日志：`LogBridge.installProcessLogging(pkg)` 将 `Logger` 与 `XServiceManager.LogDelegate` 统一桥接到 `forwardLog` → `IRuleService.log()` → `GodModeLog.write()`
 
 ### Binder 死亡与重注册
 
@@ -320,13 +327,19 @@ restoreRules(zipUri):
 
 ---
 
-## 关键类索引（6.10.x）
+## 关键类索引（post-6.11.0）
 
 | 类名 | 角色 | 所在包 |
 |------|------|--------|
 | `IRuleService` | 唯一 AIDL 合同（含 identity/lease/mutate/undo/snapshot/observer） | `ipc/contract` |
 | `RuleServiceContract` | 合同常量（descriptor/fingerprint/protocol/build/op/result） | `ipc` |
-| `RuleServiceClient` | DCL 单例 + 握手 + SharedMemory 读取 + FD mutate + 对账 | `ipc` |
+| `ServiceConnection` | DCL 单例 + 握手 + Binder 重连 + 观察者重注册（旧 Client 建连职责） | `ipc` |
+| `LogBridge` | `installProcessLogging/forwardLog` 日志桥接（旧 Client 日志职责） | `ipc` |
+| `RuleReader` | SharedMemory 读取 + sha256 校验 + 快照 API（旧 Client 读职责） | `ipc` |
+| `ObserverCenter` | 观察者注册 + `ObserverCallback` + `ClientEditState` 编辑投影归属（旧 Client 观察职责） | `ipc` |
+| `LeaseHub` | 短租约开/关入口（旧 Client 租约职责） | `ipc` |
+| `RuleEditorClient` | FD mutate + 对账 + `writeUndoableRule/undoLatest`（旧 Client 写职责） | `editor` |
+| `ImageStore` | 受限图片 FD 导出（旧 Client 图片职责） | `ipc` |
 | `RuleServiceServer` | `IRuleService.Stub` 权威实现 | `control` |
 | `OperationLeaseController/Coordinator/OperationLeaseParcel` | 短租约调度与持久化 permit | `control/ipc/contract` |
 | `EditorHistoryOwnerRegistry` | 历史作用域（owner / editRevision epoch）生命 | `control` |

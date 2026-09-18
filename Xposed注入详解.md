@@ -1,10 +1,10 @@
 # Xposed 注入详解
 
-> **版本与权威性：** 本页反映当前主线 **v6.10.x** 的注入层。旧版 v6.8.0 为事后总结，现行规范以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)（[`6.10 IPC 合同`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/6.10-ipc-authority.md)）为准。
+> **版本与权威性：** 本页反映当前主线 **v6.11.0** 的注入层。旧版 v6.8.0 为事后总结，现行规范以主仓库 [`docs/`](https://github.com/firesahc/Xposed-GodMode-Pro/tree/main/docs)（[`6.10 IPC 合同`](https://github.com/firesahc/Xposed-GodMode-Pro/blob/main/docs/6.10-ipc-authority.md)）为准。
 
 ## 概述
 
-v6.10.x 的注入层仍是连接 Xposed Framework 与业务逻辑的桥梁，但在 6.10 合同硬切后新增两条 guard：① `AppInjector` 在 `RuleServiceClient.awaitReady` 握手失败时 **不安装任何业务 Hook**（避免半初始化）；② `HookRegistry` 对 Recycler 三 Hook 采用 **分装独立安装**，ROM 缺一不影响其余。入口类 `ModuleBootstrap`（`com.kaisar.xposed.godmode.inject`）同时实现 `IXposedHookZygoteInit` 与 `IXposedHookLoadPackage`。
+v6.11.0 的注入层仍是连接 Xposed Framework 与业务逻辑的桥梁，但在 6.10 合同硬切后新增两条 guard：① `AppInjector` 在 `ServiceConnection.awaitReady` 握手失败时 **不安装任何业务 Hook**（避免半初始化）；② `HookRegistry` 对三类核心 Hook 采用 **分装独立安装**，ROM 缺一不影响其余。入口类 `ModuleBootstrap`（`com.kaisar.xposed.godmode.inject`）同时实现 `IXposedHookZygoteInit` 与 `IXposedHookLoadPackage`。
 
 ## 入口声明
 
@@ -66,10 +66,11 @@ ModuleBootstrap.handleLoadPackage(lpparam)
   │
   └─ 普通应用
       └─ AppInjector.inject(lpp, packageName)     // 原 injectIntoTargetApp()
-          ├─ hookActivityOnResume()
-          ├─ hookActivityOnCreate()
+          ├─ LogBridge/ ServiceConnection 握手
           ├─ HookRegistry.registerAll()            // 原 registerHooks()
-          └─ registerObserver()
+          ├─ 装配门面（gate/Port/Coordinator/选图口）
+          ├─ EventBus 注册订阅者
+          └─ ObserverCenter.addObserver()
 ```
 
 ### "android" 包 → ServiceBootstrapper.bootstrap()
@@ -88,36 +89,44 @@ ModuleBootstrap.handleLoadPackage(lpparam)
 
 注入前会先检查进程名与阻断列表（`BlockListChecker`），只有 `processName == packageName` 的主进程才进入注入。6.10 额外要求先完成 IPC 握手，失败直接返回，不安装任何副作用 Hook。
 
-## AppInjector.inject() 四步注入（v6.10 guard）
+## AppInjector.inject() 注入流程（v6.11 门面）
 
 ```java
 // AppInjector.inject() 实际代码（app/inject/AppInjector.java）
 public void inject(LoadPackageParam lpp, String packageName) {
-    RuleServiceClient c = RuleServiceClient.getDefault();
-    c.installProcessLogging(packageName);          // 0. 日志 sink 先装
-    if (!c.awaitReady(2500L)) {                   // 1. descriptor + fingerprint 硬切
+    LogBridge.getDefault().installProcessLogging(packageName); // 0. 日志 sink 先装
+    if (!ServiceConnection.getDefault().awaitReady(2500L)) {   // 1. descriptor + fingerprint 硬切
         Logger.e(TAG, "IPC handshake failed; skip hooks for " + packageName
-                + ", state=" + c.getServiceState());
+                + ", state=" + ServiceConnection.getDefault().getServiceState());
         return;                                    // ← 半初始化 guard
     }
-    HookRegistry.HookInstallReport r = HookRegistry.registerAll(switchProp); // 2. 装 Hook
-    if (!r.coreReady) {                           //    核心 Hook 缺失 → 不装 runtime
+    HookRegistry.HookInstallReport r = HookRegistry.registerAll(switchProp); // 2. 装物理 Hook
+    if (!r.coreReady) {                           //    三项核心缺一 → 不装 runtime
         Logger.e(TAG, "lifecycle hooks unavailable; skip runtime for " + packageName);
         return;
     }
+    assembleRepeatableGate();                      // 2.1 gate 装配
+    assembleRecyclerBindingPort();                 // 2.2 Port + Coordinator 装配
+    assembleImagePickPort();                       // 2.3 ActivityResultHook 装配给面板
+    if (!registerRuleLifecycleManager(packageName)) { // 2.4 EventBus 注册
+        return;
+    }
     RuleManager.init(packageName);                // 3. Binder 主通道 + generation
-    c.addBinderDeathListener(() -> ModuleBootstrap.notifyEditModeChanged(false));
-    c.addObserver(packageName, new ServiceObserver(callback)); // 4. IRuleObserver
+    ServiceConnection.getDefault().addBinderDeathListener(
+            () -> ModuleBootstrap.notifyEditModeChanged(false));
+    ObserverCenter.getDefault().addObserver(packageName, // 4. IRuleObserver
+            new ServiceObserver(callback));
 }
 ```
 
-| 步骤 | 方法 | 作用（6.10） |
+| 步骤 | 方法 | 作用（6.11） |
 |------|------|------|
-| 0 | `installProcessLogging()` | 为 `Logger` 与 `XServiceManager.LogDelegate` 装 durable sink，后续 `forwardLog` 走同一合同 |
-| 1 | `awaitReady(2500)` | 3 次重试 +(80/160ms) 拿 `IBinder` → 校验 descriptor → 校验 `ServiceIdentity{protocol,build,fingerprint}`，任一不一致进 `REBOOT_REQUIRED` 粘性 |
-| 2 | `HookRegistry.registerAll()` | 注册六类 Hook；返回 `coreReady` 标记核心 `LifecycleHooks` 是否就绪；Recycler 三 Hook 分装，异常隔离 |
+| 0 | `LogBridge.getDefault().installProcessLogging()` | 为 `Logger` 与 `XServiceManager.LogDelegate` 装 durable sink，后续 `forwardLog` 走同一合同 |
+| 1 | `ServiceConnection.getDefault().awaitReady(2500)` | 3 次重试拿 `IBinder` → 校验 descriptor → 校验 `ServiceIdentity{protocol,build,fingerprint}`，任一不一致进 `REBOOT_REQUIRED` 粘性 |
+| 2 | `HookRegistry.registerAll()` | 注册物理 Hook；返回 `coreReady`（仅 `onCreate/onPostResume/onDestroy` 三项物理口径）；Recycler 三 Hook 分装，异常隔离 |
+| 2.1-2.4 | `assembleRepeatableGate/assembleRecyclerBindingPort/assembleImagePickPort/registerRuleLifecycleManager` | gate 装配给 RLM 与 RAH；`RecyclerBindingCoordinator` + `RecyclerBindingSource` 经 Port 装配；`ActivityResultHook` 装配给属性面板；`EventBus` 按 Editor 先于 RLM 顺序注册 |
 | 3 | `RuleManager.init()` | 绑定 `IRuleService` 获取首份 `SharedMemory` 快照，`ServiceObserver` 回调直达 `RuleManager.acceptServiceSnapshot` |
-| 4 | `addObserver()` | 注册 `IRuleObserver`，服务端回 `ObserverRegistrationParcel{editEnabled, editRevision, generation}` 对齐本地态 |
+| 4 | `ObserverCenter.getDefault().addObserver()` | 注册 `IRuleObserver`，服务端回 `ObserverRegistrationParcel{editEnabled, editRevision, generation}` 对齐本地态 |
 
 ## 六大 Hook 详解
 
@@ -129,16 +138,13 @@ v6.8+ 将旧版 `LifecycleObserver`（曾兼任 XC_MethodHook 与 EventBus @Subs
 
 ### 1. LifecycleHooks — 生命周期 Hook 集合
 
-`LifecycleHooks`（`inject/hooks/LifecycleHooks.java`）是注入层的 Activity 生命周期 Hook 集合，不再持有业务逻辑，仅负责将原始 Activity 回调转换为 EventBus 事件。包含三类 Hook：
-
-#### ActivityResumeHook
-拦截 `Activity.onResume()`，在 `afterHookedMethod` 中调用 `sEditorOrchestrator.setActivity()`，用 `WeakReference<Activity>` 记录当前前台 Activity。
+`LifecycleHooks`（`inject/hooks/LifecycleHooks.java`）是注入层的 Activity 生命周期 Hook 集合，不再持有业务逻辑，仅负责将原始 Activity 回调转换为 EventBus 事件。包含两类 Hook：
 
 #### ActivityCreateHook
-拦截 `Activity.onCreate(Bundle)`，调用 `ModuleResources.injectInto()` 注入模块资源；若编辑模式开关开启，通过 `DecorView.post()` 异步调用 `sEditorOrchestrator.setDisplay(true)` 显示编辑面板。
+拦截 `Activity.onCreate(Bundle)`，先 `ModuleResources.injectInto()` 注入模块资源，再发布 `ActivityLifecycleEvent(Type.CREATE)`；开关门控与 `DecorView.post` 延迟显示已迁移至 `EditorOrchestrator` 订阅侧。
 
 #### LifecycleHooks 主体（XC_MethodHook）
-拦截 `onPostResume` / `onDestroy`，通过 EventBus 发布 `orchestrator/event/ActivityLifecycleEvent`。应用级事件 DTO 位于 app 层 `orchestrator/event/`，engine 的 `event/` 包只提供通用 `EventBus` 与 `@Subscribe` 基础设施：
+拦截 `onPostResume` / `onDestroy`，通过 EventBus 发布 `orchestrator/event/ActivityLifecycleEvent`。其中 RESUME 以 `onPostResume` 为唯一发布源（`onResume` 通道已合并，不再单独安装）。应用级事件 DTO 位于 app 层 `orchestrator/event/`，engine 的 `event/` 包只提供通用 `EventBus` 与 `@Subscribe` 基础设施：
 
 ```java
 public final class LifecycleHooks extends XC_MethodHook {
@@ -161,13 +167,13 @@ public final class LifecycleHooks extends XC_MethodHook {
 
 ### 2. RuleLifecycleManager — 规则生命周期管理器
 
-`RuleLifecycleManager`（`orchestrator/RuleLifecycleManager.java`）是规则应用的生命周期中枢，通过 EventBus 的 `@Subscribe` 注解消费事件。同时实现 `RecyclerAdapterHook.Delegate` 接口，为 RecyclerView 钩子提供缓存清理和重应用调度。
+`RuleLifecycleManager`（`orchestrator/RuleLifecycleManager.java`）是规则应用的生命周期中枢，通过 EventBus 的 `@Subscribe` 注解消费事件。同时实现 `RecyclerBindingPort` 端口接口，经 `RecyclerBindingSource` 薄适配器与 `RecyclerAdapterHook` 静态钩子解耦（不再实现旧 `Delegate` 直调）。
 
 **职责：**
 
 1. **订阅 `ActivityLifecycleEvent`** — RESUME 时注册 `OnGlobalLayoutListener` 并应用规则，DESTROY 时清理资源
-2. **订阅 `RulesChangedEvent`** — 使用 `RuleDiff.compute()` 计算差集（身份匹配 + 内容变更检测），撤销旧规则、应用新规则
-3. **实现 `RecyclerAdapterHook.Delegate`** — 提供 `clearAllViewControllersCache()` 和 `scheduleReapplyForActivities()` 给 RecyclerView 钩子
+2. **订阅 `RulesChangedEvent`** — 使用显式 `old/new` 快照做 `RuleDiff.compute()`（身份匹配 + 内容变更检测），只读事件快照，撤销旧规则、应用新规则
+3. **实现 `RecyclerBindingPort`** — 提供 `invalidateMatcherCaches/getViewController/scheduleReapplyForActivities` 运行时回调；装配侧 `ensureInstalled/isItemBindingActive/invalidateActivity` 经持有的 Port 适配器转发
 
 #### OnGlobalLayoutListener 注册与守护
 
@@ -187,30 +193,33 @@ public final class LifecycleHooks extends XC_MethodHook {
 
 #### 规则差异计算（onRulesChanged）
 
-使用 `engine` 层的 `RuleDiff.compute()` 替代了旧的手动 `removeAll` 逻辑：
+使用显式快照 + `engine` 层的 `RuleDiff.compute()`，只读事件自带的 `old/new`，快照替换由 `RuleManager` 发布后完成，本处不回读活引用、不做 `equals` 去重：
 
 ```
 onRulesChanged(RulesChangedEvent event):
-  1. 空值检查 + equals() 去重
-  2. RuleDiff.compute() 计算：
+  1. 显式快照 — event.newSnapshot（缺失回退 legacy rules）与 event.oldSnapshot
+     分别转 ActRules；new 为空直接返回
+  2. RuleDiff.compute() 计算（slotKey 身份 + runtimeContentEquals 内容）：
      - toRevoke：旧规则中不在新规则内（或内容已变更）的规则
-     - toApply：新规则中新增或内容已变更的规则
-  3. 撤销旧规则 — 按 isModifyRule() 分离，必须在 clearBlockedCache 之前
-  4. clearAllViewControllersCache() — 清除所有 Activity 级 Applier 缓存
-  5. 替换规则集 + 应用新规则
-  6. 防抖重应用（50ms 延迟）
+     - toApply：新规则中新增或内容已变更的规则；为空仅刷新门控
+  3. 撤销旧规则 — 按 isModifyRule() 分离，必须在失效匹配缓存之前（revoke 依赖 applier baseline）
+  4. 失效匹配定位缓存 + 应用新规则（只读快照）+ 防抖重应用（50ms 延迟）
 ```
 
 #### 防抖重应用调度（50ms）
 
 合并排程机制移除了固定 200ms 等待窗口，使用 50ms 延迟确保 RecyclerView 完成布局后再执行全树扫描。每个 Activity 独立排程队列，旧任务被新任务覆盖。
 
-#### RecyclerView Hook 惰性安装（RecyclerAdapterHook）
+#### RecyclerView Hook 惰性安装（Port + Coordinator + RAH）
 
-RecyclerView 的 Xposed Hook 统一由 `RecyclerAdapterHook` 管理，同样使用惰性安装（首次 Activity RESUME 时安装，全局一次）：
+RecyclerView 的 Xposed Hook 按 Port/Coordinator/RAH 三层分工，同样使用惰性安装（首次 Activity RESUME 时经 Port 安装，全局幂等）：
 
-- **`notifyDataSetChanged`**：拦截后通过 `RuleLifecycleManager.scheduleReapplyForActivities()` 调度重应用
-- **`bindViewHolder(ViewHolder, int)`**：item 绑定完成后直接对当前 item 应用 repeatable 规则（快速路径），消除元素短暂闪烁
+- **`RecyclerAdapterHook`（RAH，纯拦截转译）**：只做 Xposed 拦截与宿主反射提取，把 `adapter/holder/itemView/viewType` 纯数据转交给 `RecyclerBindingCoordinator`，自身不存 token、不做匹配
+- **`RecyclerBindingCoordinator`**：持有 token/epoch 存储与 repeatable 匹配应用逻辑（`onNotifyChanged/onBeforeBind/onAfterBind/onRecycled`），经 `RecyclerBindingPort` 回调运行时
+- **`RecyclerBindingPort` / `RecyclerBindingSource`**：运行时回调三方法由 `RuleLifecycleManager` 实现，装配/诊断/清理三方法由 inject 侧薄适配器转发 RAH 静态方法，运行时不直调静态钩子
+
+- **`notifyDataSetChanged`**：经 Coordinator 门控与规则预检后清匹配缓存并调度防抖重应用
+- **`bindViewHolder(ViewHolder, int)`**：前钩记 token、后钩对当前 item 应用 repeatable 规则（快速路径），消除元素短暂闪烁
 - **`onViewRecycled(ViewHolder)`**：View 回收时撤销所有已应用规则，防止缓存误命中导致规则逐步吞噬元素
 
 关键设计点：
@@ -410,7 +419,7 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
          })
 ```
 
-完整 IPC 写路径：`IRuleEditor.writeRule()` → `RuleEditorClient` → `RuleServiceClient.writeRule()` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository` → 保存截图并更新 `RuleCache` + `RuleStore` → `ObserverRegistry` 通知观察者。
+ 完整 IPC 写路径：`IRuleEditor.writeRule()` → `RuleEditorClient` → AIDL Binder → `RuleServiceServer.writeRule()` → `RuleRepository` → 保存截图并更新 `RuleCache` + `RuleStore` → `ObserverRegistry` 通知观察者。
 
 ## PreviewHandler 预览
 
@@ -459,34 +468,36 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
   ┌───────────────────────────────────────────┐
   │  普通应用                                  │
   │  → AppInjector.inject()                   │
-  │    ├─ hookActivityOnResume()              │
-  │    ├─ hookActivityOnCreate()              │
+  │    ├─ LogBridge/ServiceConnection 握手     │
+  │    ├─ HookRegistry.registerAll()（物理 Hook）│
+  │    ├─ 装配 gate/Port/Coordinator/选图口    │
+  │    ├─ EventBus 注册订阅者                  │
   │    │   → ModuleResources.injectInto()     │
   │    │   → EditorOrchestrator.setDisplay    │
-  │    ├─ HookRegistry.registerAll()          │
-  │    └─ registerObserver()                  │
+  │    └─ ObserverCenter.addObserver()         │
   └───────────────────────────────────────────┘
 
- 注册的 Hook:
- ┌───────────────────────────────────────────────┐
- │  1. ActivityResumeHook (onResume)             │
- │     → 记录当前 Activity                       │
- │  2. ActivityCreateHook (onCreate)             │
- │     → 注入模块资源 + 编辑面板                   │
- │  3. LifecycleHooks (onPostResume/onDestroy)   │
- │     → 发布 ActivityLifecycleEvent 到 EventBus │
- │                                               │
- │  4. DebugHooks                                │
- │     ├─ SystemProperties (Legacy/Modern)       │
- │     ├─ DisplayProperties.debug_layout()       │
- │     └─ onDebugDrawMargins 抑制                │
- │                                               │
- │  5. TouchHook (View.dispatchTouchEvent)       │
- │     → EditorOrchestrator.onTouchEvent()       │
- │                                               │
- │  6. KeyHook (dispatchKeyEvent)                │
- │     → 音量键 → 面板切换/导航                     │
- └───────────────────────────────────────────────┘
+  注册的 Hook:
+  ┌───────────────────────────────────────────────┐
+  │  1. ActivityCreateHook (onCreate)             │
+  │     → 注入模块资源 + 发布 CREATE               │
+  │  2. LifecycleHooks (onPostResume/onDestroy)   │
+  │     → 发布 ActivityLifecycleEvent 到 EventBus │
+  │     → RESUME 唯一源为 onPostResume             │
+  │  3. ActivityResultHook (onActivityResult)     │
+  │     → 图片选择端口实现，交付属性面板            │
+  │                                               │
+  │  4. DebugHooks                                │
+  │     ├─ SystemProperties (Legacy/Modern)       │
+  │     ├─ DisplayProperties.debug_layout()       │
+  │     └─ onDebugDrawMargins 抑制                │
+  │                                               │
+  │  5. TouchHook (View.dispatchTouchEvent)       │
+  │     → EditorOrchestrator.onTouchEvent()       │
+  │                                               │
+  │  6. KeyHook (dispatchKeyEvent)                │
+  │     → 音量键 → 面板切换/导航                     │
+  └───────────────────────────────────────────────┘
 
  规则变更流程:
  ┌────────────────┐    ┌──────────────────┐   ┌──────────────┐
@@ -500,11 +511,10 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
                            ▼
   ┌───────────────────────────────────────────────────────┐
   │  RuleLifecycleManager.onRulesChanged()                │
- │  ├─ equals 去重                                        │
- │  ├─ RuleDiff.compute() 计算差异                         │
- │  ├─ 撤销旧规则 (按 isModifyRule 分离)                    │
- │  ├─ 应用新规则 → ViewController.applyRuleBatch()        │
- │  └─ scheduleRuleReapplication (主线程合并排程)          │
+  │  ├─ 显式 old/new 快照 + RuleDiff.compute()            │
+  │  ├─ 撤销旧规则 (按 isModifyRule 分离，先于缓存失效)     │
+  │  ├─ 应用新规则（只读快照）→ ViewController.applyRuleBatch() │
+  │  └─ scheduleRuleReapplication (主线程合并排程)          │
  └───────────────────────────────────────────────────────┘
                            │
                            ▼
@@ -545,10 +555,13 @@ int applyRuleBatch(Activity activity, List<RuleRecord> rules, Runnable onComplet
 |----|--------|------|
 | `ModuleBootstrap` | `inject/` | Xposed 主入口，包分流、注入编排 |
 | `ServiceBootstrapper` | `inject/` | system_server 服务引导（原 `bootstrapSystemService()`） |
-| `AppInjector` | `inject/` | 目标应用注入编排（原 `injectIntoTargetApp()`） |
-| `HookRegistry` | `inject/` | 六大 Hook 统一注册（原 `registerHooks()`） |
-| `LifecycleHooks` | `inject/hooks/` | Activity 生命周期 Hook（onResume/onCreate/onPostResume/onDestroy → 发布 EventBus 事件） |
-| `RuleLifecycleManager` | `orchestrator/` | 规则生命周期管理器（@Subscribe 消费 app 层事件，应用/撤销规则） |
+| `AppInjector` | `inject/` | 目标应用注入编排（原 `injectIntoTargetApp()`），握手经 `ServiceConnection`，日志经 `LogBridge`，观察者经 `ObserverCenter` 真单例 |
+| `HookRegistry` | `inject/` | 物理 Hook 统一注册（原 `registerHooks()`）；不再注册 EventBus，`coreReady` 仅为 `onCreate/onPostResume/onDestroy` 三项物理口径 |
+| `LifecycleHooks` | `inject/hooks/` | Activity 生命周期 Hook（onCreate→CREATE，onPostResume→RESUME 唯一源，onDestroy→DESTROY，发布 EventBus 事件） |
+| `RuleLifecycleManager` | `orchestrator/` | 规则生命周期管理器（@Subscribe 消费 app 层事件，应用/撤销规则；实现 `RecyclerBindingPort` 运行时侧） |
+| `RecyclerBindingPort` | `orchestrator/` | 绑定端口契约；运行时与静态钩子解耦，RLM 实现运行时侧，`RecyclerBindingSource` 转发装配侧 |
+| `RecyclerBindingCoordinator` | `orchestrator/` | 绑定协调器；持有 token/epoch 与 repeatable 匹配应用逻辑，RAH 只做拦截转译 |
+| `ActivityResultHook` | `inject/hooks/` | 图片选择端口 inject 侧实现（`onActivityResult`），装配给属性面板持有 |
 | `DebugHooks` | `inject/hooks/` | 调试布局模式 |
 | `InteractionHooks` | `inject/hooks/` | 触摸事件 Hook + 音量键 Hook |
 | `TouchHook` | `inject/hooks/` | 触摸事件拦截 |

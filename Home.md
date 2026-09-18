@@ -21,7 +21,7 @@
 
 | 页面 | 说明 |
 |------|------|
-| [架构概览](架构概览) | v6.10.x 三模块依赖、进程架构图、组件职责（新增 RuleServiceClient / OperationLeaseController / UndoJournal） |
+| [架构概览](架构概览) | v6.10.x 三模块依赖、进程架构图、组件职责（6.10 新增 `RuleServiceClient` / `OperationLeaseController` / `UndoJournal`；6.11 起 `RuleServiceClient` 已拆为 `ServiceConnection` / `RuleReader` / `ObserverCenter` / `LogBridge` 等职责门面真单例） |
 | [Hook清单](Hook清单) | Xposed 钩子注入点总览、注入流程（含握手失败 guard 与 Recycler 三 Hook 分装） |
 | [Xposed注入详解](Xposed注入详解) | 注入层完整分析：initZygote、handleLoadPackage 分流、六大 Hook、Property 响应式链、ViewController 管线、握手失败不装业务 Hook 的保护 |
 | [IPC与持久化](IPC与持久化) | 6.10 单一合同 `IRuleService`：descriptor 硬切、SharedMemory 快照、FD mutate、RuleRepository 持久化优先、generation 与备份恢复 |

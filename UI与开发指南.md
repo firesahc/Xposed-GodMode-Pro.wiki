@@ -281,7 +281,7 @@ pluginManagement {
 1. ** bump `PROTOCOL_VERSION` + `CONTRACT_FINGERPRINT`** — `RuleServiceContract` 唯一指纹（如 `iruleservice-61000-fd-mutate-v4`）
 2. **`IRuleService.aidl` + 关联 `*Parcel.java`** — 新增 transaction 与 parcel，保持旧 transaction 不语义变更
 3. **`RuleServiceServer` + `OperationLeaseController/Coordinator`** — 新增 `OP_*` 互斥与权限判定
-4. **`RuleServiceClient` + `ServiceDiagnostic`** — 握手、诊断与 `REBOOT_REQUIRED` 感知
+4. **`ServiceConnection` + `ServiceDiagnostic`** — 握手、诊断与 `REBOOT_REQUIRED` 感知（6.10 时为 `RuleServiceClient`，6.11 起拆为 `ServiceConnection` 等职责门面真单例）
 5. **`scripts/verify-stabilization.ps1` 门禁 + 模拟器/真机验证** — JVM / AndroidTest / 注入 / Binder death / Recycler 等独立证据
 
 ---
@@ -334,7 +334,7 @@ logcat -s ModuleBootstrap:D | grep "injection complete"
 ### IPC 通信失败
 
 - 确认 `XServiceManager` 已在 system_server 安装桥（日志搜索 `clipboard transaction bridge installed`）
-- 如果 `RuleServiceClient.getDefault()` 无法连接服务，会记录连接错误并使用安全默认值
+- 如果 `ServiceConnection.getDefault()` 无法连接服务，会记录连接错误并使用安全默认值
 
 ### 备份与恢复
 
@@ -396,7 +396,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
     Logger.d/i/w/e(TAG, msg)
       → Logger.dispatch(level, tag, msg)        // 通过 ThreadPools.IO 异步派发
         → Writer                                  // Logger.setWriter() 注入
-    → RuleServiceClient.forwardLog()        // IPC Binder → system_server
+    → LogBridge.getDefault().forwardLog()        // IPC Binder → system_server
              → RuleServiceServer.log()
                → GodModeProLog.write()               // 写入统一文件
 
@@ -416,8 +416,8 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | 进程 | 写入方式 | 路径 |
 |------|----------|------|
 | system_server | `GodModeProLog.write()` 同进程直写 | `/data/misc/godmode/godmodepro.log` |
-| 目标 App 进程 | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
-| GodModePro UI | `RuleServiceClient.forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
+| 目标 App 进程 | `LogBridge.getDefault().forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
+| GodModePro UI | `LogBridge.getDefault().forwardLog()` → AIDL `log(...)` → `GodModeProLog.write()` | 同上 |
 
 **目录与权限:** 首次写入时自动创建 `/data/misc/godmode/`：
 - 目录设为 owner 可读 + 世界可写/可执行（跨 UID 共享目录创建文件需要）
@@ -464,7 +464,7 @@ GodModePro 采用**统一日志架构**——所有进程的日志最终写入 s
 | `RuleRecordDetailsFragment` | 规则详情页 |
 | `RuleRecordFactory` | 规则工厂（`editor/rule/`） |
 | `RuleRecordListFragment` | 规则列表页 |
-| `RuleServiceClient` | IPC 客户端桥接 |
+| `ServiceConnection` / `RuleReader` / `ObserverCenter` / `LogBridge` | IPC 职责门面真单例群（6.10 时合为 `RuleServiceClient`，6.11 起按连接、读、订阅、日志拆分） |
 | `RuleServiceServer` | AIDL 服务端 |
 | `SettingsFragment` | 设置界面 |
 | `SharedViewModel` | 共享 ViewModel |

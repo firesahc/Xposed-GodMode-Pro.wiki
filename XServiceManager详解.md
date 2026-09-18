@@ -4,14 +4,14 @@
 
 ## 概述
 
-XServiceManager 是 **v6.10.x** 在 `system_server` 中暴露常驻 `IRuleService`（`godmode`）的底层桥。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。**6.10 的新合同 `IRuleService` 仍复用此桥**，`RuleServiceClient.ensureConnection()` 先经 `XServiceManager` 拿 `IBinder`，再做 `descriptor + ServiceIdentity` 硬切。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
+XServiceManager 是 **v6.10.x** 在 `system_server` 中暴露常驻 `IRuleService`（`godmode`）的底层桥。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。**6.10 的新合同 `IRuleService` 仍复用此桥**，`ServiceConnection.getDefault().ensureConnection()` 先经 `XServiceManager` 拿 `IBinder`，再做 `descriptor + ServiceIdentity` 硬切（6.10 时为 `RuleServiceClient.ensureConnection()`，6.11 起拆为 `ServiceConnection` 等职责门面真单例）。它的目标不是向系统 `ServiceManager` 真正注册一个新服务名（如旧方案），而是复用系统已有的 `clipboard` Binder 通道，通过私有事务码查询 GodModePro 自己维护的服务表。
 
 当前实现的关键点（6.10 视角）：
 
 - `RuleServiceServer` 仍运行在 `system_server`，但实现面已从旧 `IGodModeManager.Stub` 切换为 `IRuleService.Stub`，负责规则缓存、持久化、租约与撤销账本。
 - `XServiceManager.initForSystemServer()` 只在真实 `system_server` 进程生效，返回 `boolean` 表示是否成功；`ServiceBootstrapper.bootstrap()` 会据此打日志（失败经 `getLastError()` 暴露）。
 - 自定义服务存入 XServiceManager 内部 `sCache`，例如 `"godmode" -> RuleServiceServer(IRuleService)`。
-- 客户端通过 `ServiceManager.checkService("clipboard")` 拿到系统 clipboard Binder，然后发送 XServiceManager 私有事务码；上层 `RuleServiceClient` 在此之上做 `descriptor + ServiceIdentity{fingerprint}` 硬切。
+- 客户端通过 `ServiceManager.checkService("clipboard")` 拿到系统 clipboard Binder，然后发送 XServiceManager 私有事务码；上层 `ServiceConnection` 在此之上做 `descriptor + ServiceIdentity{fingerprint}` 硬切（6.10 时为 `RuleServiceClient`）。
 - `system_server` 内 Hook `android.content.IClipboard$Stub.onTransact()`，只拦截私有事务码（`TRANSACTION_ping` / `TRANSACTION_getService` / `TRANSACTION_getStatus`），普通剪贴板事务保持系统原始路径。
 
 这套实现避免了旧方案替换全局 clipboard Binder 带来的副作用，尤其降低浏览器、WebView 或依赖剪贴板服务的应用在 Android 10 上受到影响的风险。
@@ -280,7 +280,7 @@ private static boolean handlePingTransaction(Parcel data, Parcel reply) {
 }
 ```
 
-`pingBridge()` 是 `getService()` 的前置探测，避免在桥接未就绪时发起真正的服务查询。`RuleServiceClient.connectWithRetry()` 在每次重试前调用 `pingBridge()` 判断桥接状态。
+`pingBridge()` 是 `getService()` 的前置探测，避免在桥接未就绪时发起真正的服务查询。`ServiceConnection` 内部 `connectWithRetry()` 在每次重试前调用 `pingBridge()` 判断桥接状态（6.10 时为 `RuleServiceClient.connectWithRetry()`）。
 
 ### getRemoteBridgeStatus()
 
